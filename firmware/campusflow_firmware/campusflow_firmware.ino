@@ -51,7 +51,7 @@ const unsigned long ARRIVAL_COOLDOWN_MS = 3000;
 const unsigned long SIGN_HOLD_MS        = 5000;
 const unsigned long HEARTBEAT_PUSH_MS   = 15000;
 
-const float ARRIVAL_MIN_VALID_CM        = 1.8f;  // Ignore <1.8cm HC-SR04 electrical crosstalk spikes
+const float ARRIVAL_MIN_VALID_CM        = 0.05f; // Allow close-range (<2cm) hand/bus triggers cleanly
 const float ARRIVAL_THRESHOLD_CM        = 8.0f;
 const float DEPARTURE_CLEAR_CM          = 15.0f;
 const int   RAIN_DETECTED_THRESHOLD     = 2600;
