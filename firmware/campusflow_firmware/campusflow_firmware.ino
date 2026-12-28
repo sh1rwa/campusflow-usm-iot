@@ -43,13 +43,13 @@ const int EXT_RST_PIN     = 14;  // Optional external reset button
 const int BUZZER_PIN      = 12;  // Onboard piezo buzzer
 
 // --- Timings & Thresholds ---
-const unsigned long IR_COOLDOWN_MS      = 400;
-const unsigned long US_INTERVAL_MS      = 250;
-const unsigned long RAIN_INTERVAL_MS    = 1000;
-const unsigned long DHT_INTERVAL_MS     = 5000;
-const unsigned long ARRIVAL_COOLDOWN_MS = 10000;
+const unsigned long IR_COOLDOWN_MS      = 350;
+const unsigned long US_INTERVAL_MS      = 200;
+const unsigned long RAIN_INTERVAL_MS    = 600;
+const unsigned long DHT_INTERVAL_MS     = 2500;
+const unsigned long ARRIVAL_COOLDOWN_MS = 3000;
 const unsigned long SIGN_HOLD_MS        = 5000;
-const unsigned long HEARTBEAT_PUSH_MS   = 10000;
+const unsigned long HEARTBEAT_PUSH_MS   = 15000;
 
 const float ARRIVAL_THRESHOLD_CM        = 8.0f;
 const float DEPARTURE_CLEAR_CM          = 15.0f;
@@ -218,27 +218,36 @@ float readMedianDistanceCm() {
   return b;
 }
 
-// --- Direct TLS HTTPS POST to Supabase Cloud REST API (Runs on Core 0) ---
-int postToSupabaseTable(WiFiClientSecure &tlsClient, const char* tableName, const String& jsonPayload) {
+// --- Direct TLS HTTPS POST to Supabase Cloud REST API (Runs on Core 0 with Keep-Alive + 1x Auto-Retry) ---
+int postToSupabaseTable(WiFiClientSecure &tlsClient, HTTPClient &http, const char* tableName, const String& jsonPayload) {
   String url = String(SUPABASE_URL) + "/rest/v1/" + String(tableName);
-  HTTPClient http;
   int code = -1;
-  if (http.begin(tlsClient, url)) {
-    http.setTimeout(8000);
-    http.addHeader("Content-Type", "application/json");
-    http.addHeader("apikey", SUPABASE_KEY);
-    http.addHeader("Authorization", String("Bearer ") + String(SUPABASE_KEY));
-    http.addHeader("Prefer", "return=minimal");
-    code = http.POST(jsonPayload);
-    if (code < 0) {
-      char errBuf[128] = {0};
-      tlsClient.lastError(errBuf, sizeof(errBuf));
-      Serial.print("[TLS/HTTP DIAG] ");
-      Serial.print(http.errorToString(code));
-      Serial.print(" | TLS: ");
-      Serial.println(errBuf);
+  for (int attempt = 0; attempt < 2; attempt++) {
+    http.setReuse(true); // Keep TLS connection warm for ~150ms sub-second pushes!
+    if (http.begin(tlsClient, url)) {
+      http.setTimeout(6000);
+      http.addHeader("Content-Type", "application/json");
+      http.addHeader("apikey", SUPABASE_KEY);
+      http.addHeader("Authorization", String("Bearer ") + String(SUPABASE_KEY));
+      http.addHeader("Prefer", "return=minimal");
+      code = http.POST(jsonPayload);
+      if (code > 0) {
+        // Drain any minimal body so HTTP/1.1 Keep-Alive socket stays clean
+        http.getString();
+        return code;
+      }
+      // Stale keep-alive socket or transient TLS drop: close and immediately retry once
+      http.end();
+      tlsClient.stop();
+      if (attempt == 1) {
+        char errBuf[128] = {0};
+        tlsClient.lastError(errBuf, sizeof(errBuf));
+        Serial.print("[TLS/HTTP DIAG] ");
+        Serial.print(http.errorToString(code));
+        Serial.print(" | TLS: ");
+        Serial.println(errBuf);
+      }
     }
-    http.end();
   }
   return code;
 }
@@ -329,6 +338,8 @@ void cloudSyncTask(void* parameter) {
 
   WiFiClientSecure tlsClient;
   tlsClient.setCACert(SUPABASE_ROOT_CA); // Cryptographic TLS Root CA verification (GTS Root R4)
+  HTTPClient sbHttp;
+  sbHttp.setReuse(true);
 
   WiFi.mode(WIFI_STA);
   String resolvedSsid = resolveActualHotspotSsid(WIFI_SSID);
@@ -388,7 +399,7 @@ void cloudSyncTask(void* parameter) {
       String body;
       serializeJson(doc, body);
 
-      int code = postToSupabaseTable(tlsClient, "bus_arrivals", body);
+      int code = postToSupabaseTable(tlsClient, sbHttp, "bus_arrivals", body);
       Serial.print("[SUPABASE bus_arrivals] HTTP ");
       Serial.println(code);
       postToOptionalFastApi(tlsClient, "/api/bus-arrival", body);
@@ -431,7 +442,7 @@ void cloudSyncTask(void* parameter) {
       String body;
       serializeJson(doc, body);
 
-      int code = postToSupabaseTable(tlsClient, "telemetry_logs", body);
+      int code = postToSupabaseTable(tlsClient, sbHttp, "telemetry_logs", body);
       Serial.print("[SUPABASE telemetry_logs | ");
       Serial.print(evBuf);
       Serial.print(" | Pax=");
@@ -560,9 +571,11 @@ void loop() {
     } else if (distCm > DEPARTURE_CLEAR_CM) {
       consecutiveClearCount++;
       consecutiveCloseCount = 0;
-      bool cooldownOk = (lastArrivalMs == 0) || (now - lastArrivalMs >= ARRIVAL_COOLDOWN_MS);
-      if (!bayArmedForNextBus && consecutiveClearCount >= 2 && cooldownOk) {
+      if (!bayArmedForNextBus && consecutiveClearCount >= 2) {
         bayArmedForNextBus = true;
+        // Log explicit bus departure (distance_cm > 15cm) so dashboard clears "SHUTTLE ARRIVED" immediately!
+        queueBusArrivalPush(passengerCount, distCm);
+        Serial.println("--- [BUS DEPARTED] Bay clear (>15cm) -> re-armed! ---");
       }
     } else {
       consecutiveCloseCount = 0;
@@ -570,7 +583,7 @@ void loop() {
     }
   }
 
-  // 6. Poll MH-RD Rain Sensor every 1,000 ms
+  // 6. Poll MH-RD Rain Sensor every 600 ms
   if (now - lastRainMs >= RAIN_INTERVAL_MS) {
     lastRainMs    = now;
     latestRainAdc = analogRead(RAIN_AO_PIN);
@@ -581,17 +594,22 @@ void loop() {
     }
   }
 
-  // 7. Poll DHT11 every 5,000 ms
+  // 7. Poll DHT11 every 2,500 ms and push immediately whenever Temp (>=0.3C) or Humidity (>=2%) changes!
   if (lastDhtMs == 0 || (now - lastDhtMs >= DHT_INTERVAL_MS)) {
     lastDhtMs = now;
     float t = 0, h = 0;
     if (readDht11Direct(DHT_PIN, t, h) == 0) {
+      bool changed = (fabs(t - latestTempC) >= 0.3f) || (fabs(h - latestHumid) >= 2.0f);
       latestTempC = t;
       latestHumid = h;
-      portENTER_CRITICAL(&stateMux);
-      sharedTempC    = latestTempC;
-      sharedHumidPct = latestHumid;
-      portEXIT_CRITICAL(&stateMux);
+      if (changed) {
+        queueTelemetryPush("WEATHER");
+      } else {
+        portENTER_CRITICAL(&stateMux);
+        sharedTempC    = latestTempC;
+        sharedHumidPct = latestHumid;
+        portEXIT_CRITICAL(&stateMux);
+      }
     }
   }
 }

@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
 import {
   Bus,
   CloudRain,
@@ -57,18 +57,147 @@ function formatClockTime(isoStr) {
   return new Date(isoStr).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 }
 
+function crowdLevelFor(count) {
+  if (count <= 3) return 'LOW';
+  if (count <= 6) return 'MEDIUM';
+  return 'HIGH';
+}
+
+// Client-side mirror of FastAPI's Weather-Adjusted Time-to-Capacity model so Supabase Realtime
+// WebSocket pushes render directly in < 0.5 seconds without waiting on a Render US-West round-trip!
+function computeInstantPredictionAndAlerts(row, stream, prevPrediction) {
+  const cMax = prevPrediction?.max_capacity || 10;
+  const count = Number(row.passenger_count ?? 0);
+  const isRaining = Boolean(row.is_raining);
+  const rainAdc = Number(row.rain_adc ?? 4095);
+  const tempC = Number(row.temperature_c ?? 26.0);
+
+  let mWeather = 1.0;
+  let weatherCode = 'DRY_NORMAL';
+  let weatherLabel = '1.00x Normal Dry';
+  if (isRaining && rainAdc < 1500) {
+    mWeather = 1.5;
+    weatherCode = 'HEAVY_RAIN';
+    weatherLabel = '1.50x Heavy Rain Surge';
+  } else if (isRaining) {
+    mWeather = 1.4;
+    weatherCode = 'RAIN_DETECTED';
+    weatherLabel = '1.40x Rain Surge';
+  } else if (tempC >= 33.0) {
+    mWeather = 1.15;
+    weatherCode = 'HIGH_HEAT';
+    weatherLabel = '1.15x High Heat Surge';
+  }
+
+  // Rolling 3-minute base arrival rate from live stream, falling back to previous FastAPI rate
+  const nowMs = Date.now();
+  const inWindow = (stream || []).filter((r) => {
+    const t = new Date(r.created_at).getTime();
+    return Number.isFinite(t) && nowMs - t <= 180000;
+  });
+
+  let rBase = Number(prevPrediction?.base_arrival_rate_per_min || 0.6);
+  let rateSource = prevPrediction?.rate_source || 'historical_hourly_fallback';
+  if (inWindow.length >= 2) {
+    let posEntries = 0;
+    for (let i = 1; i < inWindow.length; i++) {
+      const diff = Number(inWindow[i].passenger_count) - Number(inWindow[i - 1].passenger_count);
+      if (diff > 0) posEntries += diff;
+    }
+    const elapsedMin = Math.max(
+      1.0,
+      (new Date(inWindow[inWindow.length - 1].created_at).getTime() - new Date(inWindow[0].created_at).getTime()) /
+        60000.0
+    );
+    if (posEntries > 0) {
+      rBase = Math.round((posEntries / Math.min(3.0, elapsedMin)) * 100) / 100;
+      rateSource = 'live_3min_window';
+    }
+  }
+
+  const rEff = Math.round(rBase * mWeather * 100) / 100;
+  let tCap = null;
+  let capacityStatus = 'Stable / Low Flow';
+  if (count >= cMax) {
+    tCap = 0.0;
+    capacityStatus = 'At Capacity';
+  } else if (rEff > 0) {
+    tCap = Math.round(((cMax - count) / rEff) * 100) / 100;
+    capacityStatus = `~${tCap.toFixed(1)} mins to full capacity`;
+  }
+
+  const shouldAlert = count >= cMax || (tCap !== null && count > 0 && tCap <= 5.0) || (isRaining && count >= 4);
+
+  const prediction = {
+    max_capacity: cMax,
+    current_count: count,
+    base_arrival_rate_per_min: rBase,
+    rate_source: rateSource,
+    weather_multiplier: mWeather,
+    weather_code: weatherCode,
+    weather_label: weatherLabel,
+    effective_arrival_rate_per_min: rEff,
+    estimated_minutes_to_capacity: tCap,
+    capacity_status: capacityStatus,
+    should_trigger_alert: shouldAlert,
+  };
+
+  let activeAlerts = [];
+  if (shouldAlert) {
+    const tStr = tCap !== null ? tCap.toFixed(1) : '0.0';
+    const alertType = isRaining ? 'RAIN_SURGE_PREDICTION' : 'CAPACITY_THRESHOLD';
+    const severity = count >= 7 || (tCap !== null && tCap <= 2.5) ? 'CRITICAL' : 'WARNING';
+    const message = isRaining
+      ? `Predicted overcrowding in ${tStr} mins due to rain surge (${mWeather.toFixed(2)}x) — recommend dispatching extra shuttle or using Stop B.`
+      : `High shelter demand (${count}/${cMax} waiting, full capacity in ~${tStr} mins) — recommend extra shuttle dispatch.`;
+    activeAlerts = [
+      {
+        id: `rt-${row.id || nowMs}`,
+        created_at: row.created_at || new Date().toISOString(),
+        alert_type: alertType,
+        severity,
+        message,
+        active: true,
+      },
+    ];
+  }
+
+  return { prediction, activeAlerts };
+}
+
 export default function App() {
   const [liveData, setLiveData] = useState(null);
   const [analytics, setAnalytics] = useState(null);
   const [connected, setConnected] = useState(false);
   const [lastSyncTime, setLastSyncTime] = useState(null);
+  const lastRtTelemetryMsRef = useRef(0);
+  const lastRtBusMsRef = useRef(0);
 
   const fetchLive = useCallback(async () => {
     try {
       const res = await fetch(`${API_BASE}/api/live`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
-      setLiveData(data);
+      setLiveData((prev) => {
+        if (!prev) return data;
+        const apiTelMs = new Date(data?.latest_telemetry?.created_at || 0).getTime() || 0;
+        const keepNewerTel = lastRtTelemetryMsRef.current > apiTelMs + 500;
+
+        const apiBusMs = new Date(data?.last_bus_arrived_at || 0).getTime() || 0;
+        const keepNewerBus = Date.now() - lastRtBusMsRef.current < 8000 && lastRtBusMsRef.current > apiBusMs;
+
+        return {
+          ...data,
+          latest_telemetry: keepNewerTel ? prev.latest_telemetry : data.latest_telemetry,
+          crowd_level: keepNewerTel ? prev.crowd_level : data.crowd_level,
+          prediction: keepNewerTel ? prev.prediction : data.prediction,
+          active_alerts: keepNewerTel ? prev.active_alerts : data.active_alerts,
+          recent_telemetry_stream: keepNewerTel ? prev.recent_telemetry_stream : data.recent_telemetry_stream,
+          shuttle_at_bay: keepNewerBus ? prev.shuttle_at_bay : data.shuttle_at_bay,
+          last_bus_arrived_at: keepNewerBus ? prev.last_bus_arrived_at : data.last_bus_arrived_at,
+          recent_bus_arrivals: keepNewerBus ? prev.recent_bus_arrivals : data.recent_bus_arrivals,
+        };
+      });
       setConnected(true);
       setLastSyncTime(new Date());
     } catch (err) {
@@ -91,18 +220,57 @@ export default function App() {
     fetchLive();
     fetchAnalytics();
 
-    // Sub-1.5s live polling fallback so split-screen demo never lags or goes stale
-    const liveInterval = setInterval(fetchLive, 1400);
+    // Background sync (5s) for analytics & alerts; Supabase Realtime WebSocket handles instant (<0.5s) live updates!
+    const liveInterval = setInterval(fetchLive, 5000);
     const analyticsInterval = setInterval(fetchAnalytics, 15000);
 
-    // Supabase Realtime WebSocket push subscription when configured
+    // Direct Supabase Realtime WebSocket push subscription (Singapore -> Browser directly, zero Render hop!)
     let channel = null;
     if (hasSupabaseConfig && supabase) {
       channel = supabase
         .channel('campusflow-realtime')
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'telemetry_logs' }, () => fetchLive())
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'bus_arrivals' }, () => fetchLive())
-        .on('postgres_changes', { event: '*', schema: 'public', table: 'alerts' }, () => fetchLive())
+        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'telemetry_logs' }, (payload) => {
+          const row = payload?.new;
+          if (!row || row.is_synthetic) return;
+          lastRtTelemetryMsRef.current = new Date(row.created_at || Date.now()).getTime() || Date.now();
+          setConnected(true);
+          setLastSyncTime(new Date());
+          setLiveData((prev) => {
+            const base = prev || {};
+            const prevStream = base.recent_telemetry_stream || [];
+            const nextStream = [...prevStream.filter((r) => r.id !== row.id), row].slice(-25);
+            const { prediction, activeAlerts } = computeInstantPredictionAndAlerts(row, nextStream, base.prediction);
+            return {
+              ...base,
+              latest_telemetry: row,
+              crowd_level: row.crowd_level || crowdLevelFor(Number(row.passenger_count ?? 0)),
+              prediction,
+              active_alerts: activeAlerts,
+              recent_telemetry_stream: nextStream,
+            };
+          });
+        })
+        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'bus_arrivals' }, (payload) => {
+          const row = payload?.new;
+          if (!row) return;
+          const isArrival = Number(row.distance_cm) < 15.0;
+          lastRtBusMsRef.current = Date.now();
+          setConnected(true);
+          setLastSyncTime(new Date());
+          setLiveData((prev) => {
+            const base = prev || {};
+            const prevArrivals = base.recent_bus_arrivals || [];
+            const nextArrivals = isArrival
+              ? [row, ...prevArrivals.filter((b) => b.id !== row.id)].slice(0, 10)
+              : prevArrivals;
+            return {
+              ...base,
+              shuttle_at_bay: isArrival,
+              last_bus_arrived_at: isArrival ? row.arrived_at : base.last_bus_arrived_at,
+              recent_bus_arrivals: nextArrivals,
+            };
+          });
+        })
         .subscribe();
     }
 

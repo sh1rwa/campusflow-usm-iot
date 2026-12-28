@@ -7,6 +7,7 @@ Endpoints:
   - GET  /api/analytics/hourly (24-hour USM demand profile, Top 3 peak hours, Rainy vs. Dry comparison)
 """
 
+import asyncio
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
@@ -374,21 +375,30 @@ async def get_live_snapshot() -> Dict[str, Any]:
 
     if sb_url:
         async with httpx.AsyncClient(timeout=10.0) as client:
-            recent_live = await sb_fetch_recent_live(sb_url, sb_key, limit=30)
-            arr_resp = await client.get(
-                f"{sb_url}/rest/v1/bus_arrivals",
-                params={"order": "arrived_at.desc", "limit": "10"},
-                headers=_sb_headers(sb_key),
+            headers = _sb_headers(sb_key)
+            live_resp, arr_resp, al_resp = await asyncio.gather(
+                client.get(
+                    f"{sb_url}/rest/v1/telemetry_logs",
+                    params={"is_synthetic": "eq.false", "order": "created_at.desc", "limit": "30"},
+                    headers=headers,
+                ),
+                client.get(
+                    f"{sb_url}/rest/v1/bus_arrivals",
+                    params={"order": "arrived_at.desc", "limit": "20"},
+                    headers=headers,
+                ),
+                client.get(
+                    f"{sb_url}/rest/v1/alerts",
+                    params={"order": "created_at.desc", "limit": "10"},
+                    headers=headers,
+                ),
             )
+            live_resp.raise_for_status()
             arr_resp.raise_for_status()
-            arrivals = arr_resp.json()
-
-            al_resp = await client.get(
-                f"{sb_url}/rest/v1/alerts",
-                params={"order": "created_at.desc", "limit": "10"},
-                headers=_sb_headers(sb_key),
-            )
             al_resp.raise_for_status()
+
+            recent_live = live_resp.json()
+            arrivals = arr_resp.json()
             all_alerts = al_resp.json()
 
             if not recent_live:
@@ -396,7 +406,7 @@ async def get_live_snapshot() -> Dict[str, Any]:
                 syn_resp = await client.get(
                     f"{sb_url}/rest/v1/telemetry_logs",
                     params={"order": "created_at.desc", "limit": "1"},
-                    headers=_sb_headers(sb_key),
+                    headers=headers,
                 )
                 syn_resp.raise_for_status()
                 syn_rows = syn_resp.json()
@@ -416,7 +426,7 @@ async def get_live_snapshot() -> Dict[str, Any]:
     else:
         recent_live = list(reversed(LOCAL_LIVE_LOGS[-30:]))
         latest = recent_live[0] if recent_live else LOCAL_SYNTHETIC_LOGS[-1]
-        arrivals = list(reversed(LOCAL_BUS_ARRIVALS[-10:]))
+        arrivals = list(reversed(LOCAL_BUS_ARRIVALS[-20:]))
         all_alerts = list(reversed(LOCAL_ALERTS[-10:]))
 
     active_alerts = [a for a in all_alerts if a.get("active")]
@@ -427,7 +437,7 @@ async def get_live_snapshot() -> Dict[str, Any]:
         latest_pax = int(latest.get("passenger_count", 0))
         latest_rain = bool(latest.get("is_raining", False))
         async with httpx.AsyncClient(timeout=8.0) as client:
-            if latest_pax == 0 and not latest_rain and active_alerts:
+            if not prediction["should_trigger_alert"] and active_alerts:
                 await client.patch(
                     f"{sb_url}/rest/v1/alerts",
                     params={"active": "eq.true"},
@@ -465,13 +475,16 @@ async def get_live_snapshot() -> Dict[str, Any]:
                         active_alerts = [new_al]
                         all_alerts = [new_al] + all_alerts
 
-    # Determine if shuttle arrived within the last 20 seconds for live pulsing banner
+    # Distinguish actual arrivals (distance_cm < 15.0) from explicit departure events (distance_cm >= 15.0)
+    latest_bus_event = arrivals[0] if arrivals else None
+    actual_arrivals = [b for b in arrivals if float(b.get("distance_cm", 0.0)) < 15.0]
+    last_bus_arrived_at = actual_arrivals[0]["arrived_at"] if actual_arrivals else None
+
     shuttle_at_bay = False
-    last_bus_arrived_at = arrivals[0]["arrived_at"] if arrivals else None
-    if last_bus_arrived_at:
+    if latest_bus_event and float(latest_bus_event.get("distance_cm", 999.0)) < 15.0:
         try:
-            arr_dt = datetime.fromisoformat(str(last_bus_arrived_at).replace("Z", "+00:00"))
-            shuttle_at_bay = (datetime.now(timezone.utc) - arr_dt).total_seconds() <= 20.0
+            arr_dt = datetime.fromisoformat(str(latest_bus_event["arrived_at"]).replace("Z", "+00:00"))
+            shuttle_at_bay = (datetime.now(timezone.utc) - arr_dt).total_seconds() <= 180.0
         except Exception:
             pass
 
@@ -483,7 +496,7 @@ async def get_live_snapshot() -> Dict[str, Any]:
         "prediction": prediction,
         "active_alerts": active_alerts,
         "recent_alerts": all_alerts[:10],
-        "recent_bus_arrivals": arrivals[:10],
+        "recent_bus_arrivals": actual_arrivals[:10],
         "recent_telemetry_stream": list(reversed(recent_live[:25])),
     }
 
