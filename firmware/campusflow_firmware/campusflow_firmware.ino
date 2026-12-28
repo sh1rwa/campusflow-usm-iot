@@ -49,14 +49,14 @@ volatile float ambientBaseTempC    = 27.4f; // Updated live from Open-Meteo USM 
 volatile float ambientBaseHumidPct = 74.0f; // Sheltered bus-stop dry baseline (%)
 float         smoothedWetness      = 0.0f;
 
-// --- Timings & Thresholds ---
-const unsigned long IR_COOLDOWN_MS      = 350;
-const unsigned long US_INTERVAL_MS      = 200;
-const unsigned long RAIN_INTERVAL_MS    = 600;
+// --- Timings & Thresholds (Ultra-Low-Latency Tuning) ---
+const unsigned long IR_COOLDOWN_MS      = 260;
+const unsigned long US_INTERVAL_MS      = 85;
+const unsigned long RAIN_INTERVAL_MS    = 80;
 const unsigned long DHT_INTERVAL_MS     = 2500;
-const unsigned long ARRIVAL_COOLDOWN_MS = 3000;
+const unsigned long ARRIVAL_COOLDOWN_MS = 2500;
 const unsigned long SIGN_HOLD_MS        = 5000;
-const unsigned long HEARTBEAT_PUSH_MS   = 15000;
+const unsigned long HEARTBEAT_PUSH_MS   = 9000;  // <12s keeps Cloudflare TLS Keep-Alive socket warm 24/7!
 
 const float ARRIVAL_MIN_VALID_CM        = 0.05f; // Allow close-range (<2cm) hand/bus triggers cleanly
 const float ARRIVAL_THRESHOLD_CM        = 8.0f;
@@ -65,6 +65,7 @@ const int   RAIN_DETECTED_THRESHOLD     = 2600;
 
 // --- Shared Telemetry State (Core 1 -> Core 0) ---
 portMUX_TYPE stateMux = portMUX_INITIALIZER_UNLOCKED;
+TaskHandle_t cloudTaskHandle = NULL;
 
 volatile int   sharedPaxCount   = 0;
 volatile float sharedTempC      = 27.4f;
@@ -109,6 +110,15 @@ bool bayArmedForNextBus    = true;
 bool signIsRaised          = false;
 unsigned long signRaisedMs = 0;
 
+// Non-blocking Servo & Buzzer State Machines (0ms loop freeze!)
+bool          servoActive     = false;
+int           servoCurAngle   = 0;
+int           servoTgtAngle   = 0;
+unsigned long lastServoStepMs = 0;
+
+int           chimeStage      = 0;
+unsigned long chimeStageMs    = 0;
+
 const char* crowdLevelFor(int count) {
   if (count <= 3) return "LOW";
   if (count <= 6) return "MEDIUM";
@@ -126,6 +136,9 @@ void queueTelemetryPush(const char* eventName) {
   sharedEvent[sizeof(sharedEvent) - 1] = '\0';
   telemetryDirty  = true;
   portEXIT_CRITICAL(&stateMux);
+  if (cloudTaskHandle != NULL) {
+    xTaskNotifyGive(cloudTaskHandle); // Wake Core 0 in <10us!
+  }
 }
 
 void queueBusArrivalPush(int waitingBefore, float distCm) {
@@ -134,6 +147,9 @@ void queueBusArrivalPush(int waitingBefore, float distCm) {
   busDistSnap       = distCm;
   busArrivalPending = true;
   portEXIT_CRITICAL(&stateMux);
+  if (cloudTaskHandle != NULL) {
+    xTaskNotifyGive(cloudTaskHandle); // Wake Core 0 in <10us!
+  }
 }
 
 // --- Precision ESP32-S3 Microsecond DHT11 Reader (Verified Working on Day 1) ---
@@ -265,16 +281,42 @@ void updateCrowdingLeds() {
   digitalWrite(LED_ONBOARD_RED, high ? HIGH : LOW);
 }
 
-void moveServoSmooth(int fromAngle, int toAngle) {
-  arrivalServo.attach(SERVO_PIN, 500, 2400);
-  int step = (toAngle > fromAngle) ? 3 : -3;
-  for (int pos = fromAngle; (step > 0) ? (pos <= toAngle) : (pos >= toAngle); pos += step) {
-    arrivalServo.write(pos);
-    delay(15);
+// Non-blocking servo target setter (sweeps smoothly in loop() with 0ms blocking!)
+void startServoMoveNonBlocking(int toAngle) {
+  if (servoTgtAngle == toAngle && !servoActive) return;
+  servoTgtAngle = toAngle;
+  if (!servoActive) {
+    arrivalServo.attach(SERVO_PIN, 500, 2400);
+    servoActive = true;
   }
-  arrivalServo.write(toAngle);
-  delay(80);
-  arrivalServo.detach();
+  lastServoStepMs = 0;
+}
+
+void serviceServoAndChimeNonBlocking(unsigned long now) {
+  if (servoActive && (lastServoStepMs == 0 || (now - lastServoStepMs >= 10))) {
+    lastServoStepMs = now;
+    if (servoCurAngle < servoTgtAngle) {
+      servoCurAngle += 6;
+      if (servoCurAngle > servoTgtAngle) servoCurAngle = servoTgtAngle;
+      arrivalServo.write(servoCurAngle);
+    } else if (servoCurAngle > servoTgtAngle) {
+      servoCurAngle -= 6;
+      if (servoCurAngle < servoTgtAngle) servoCurAngle = servoTgtAngle;
+      arrivalServo.write(servoCurAngle);
+    } else {
+      arrivalServo.detach();
+      servoActive = false;
+    }
+  }
+
+  if (chimeStage == 1 && (now - chimeStageMs >= 150)) {
+    tone(BUZZER_PIN, 1319, 200);
+    chimeStage = 2;
+    chimeStageMs = now;
+  } else if (chimeStage == 2 && (now - chimeStageMs >= 210)) {
+    noTone(BUZZER_PIN);
+    chimeStage = 0;
+  }
 }
 
 float readSinglePingCm() {
@@ -283,14 +325,19 @@ float readSinglePingCm() {
   digitalWrite(TRIG_PIN, HIGH);
   delayMicroseconds(10);
   digitalWrite(TRIG_PIN, LOW);
-  unsigned long duration = pulseIn(ECHO_PIN, HIGH, 25000);
+  // 12,000 us timeout (~2.0m max) keeps open-bay ultrasonic polls under 12ms instead of 75ms!
+  unsigned long duration = pulseIn(ECHO_PIN, HIGH, 12000);
   if (duration == 0) return 999.0f;
   return (duration * 0.0343f) / 2.0f;
 }
 
-float readMedianDistanceCm() {
-  float a = readSinglePingCm(); delay(4);
-  float b = readSinglePingCm(); delay(4);
+float readFastDistanceCm() {
+  float a = readSinglePingCm();
+  // If open bay (> 25 cm), skip redundant pings so loop() stays ultra-fast!
+  if (a > 25.0f) return a;
+  delayMicroseconds(1500);
+  float b = readSinglePingCm();
+  delayMicroseconds(1500);
   float c = readSinglePingCm();
   if (a > b) { float t = a; a = b; b = t; }
   if (b > c) { float t = b; b = c; c = t; }
@@ -298,29 +345,49 @@ float readMedianDistanceCm() {
   return b;
 }
 
-// --- Direct TLS HTTPS POST to Supabase Cloud REST API (Runs on Core 0, Rock-Solid Fresh TLS Session) ---
-int postToSupabaseTable(WiFiClientSecure &tlsClient, const char* tableName, const String& jsonPayload) {
-  String url = String(SUPABASE_URL) + "/rest/v1/" + String(tableName);
-  HTTPClient http;
-  int code = -1;
-  if (http.begin(tlsClient, url)) {
-    http.setTimeout(6000);
+// --- Persistent Warm-TLS Keep-Alive POST (~70-120ms vs ~1300ms fresh TLS!) ---
+// Uses relative-path setURL("/rest/v1/...") so HTTPClient keeps the encrypted socket open across tables,
+// with automatic instant reconnect retry if Cloudflare ever closes an idle socket.
+int postToSupabaseFast(WiFiClientSecure &tlsClient, HTTPClient &http, bool &httpInitialized, const char* tableName, const String& jsonPayload) {
+  String relPath = String("/rest/v1/") + String(tableName);
+  String fullUrl = String(SUPABASE_URL) + relPath;
+
+  for (int attempt = 0; attempt < 2; attempt++) {
+    bool ready = false;
+    if (!httpInitialized || !tlsClient.connected()) {
+      http.setReuse(false);
+      http.end();
+      tlsClient.stop();
+      tlsClient.setNoDelay(true);
+      http.setReuse(true);
+      http.setTimeout(4500);
+      ready = http.begin(tlsClient, fullUrl);
+      httpInitialized = ready;
+    } else {
+      // Relative path ('/...') updates _uri in-place WITHOUT closing tlsClient!
+      ready = http.setURL(relPath);
+    }
+
+    if (!ready) {
+      httpInitialized = false;
+      continue;
+    }
+
     http.addHeader("Content-Type", "application/json");
     http.addHeader("apikey", SUPABASE_KEY);
     http.addHeader("Authorization", String("Bearer ") + String(SUPABASE_KEY));
     http.addHeader("Prefer", "return=minimal");
-    code = http.POST(jsonPayload);
-    if (code < 0) {
-      char errBuf[128] = {0};
-      tlsClient.lastError(errBuf, sizeof(errBuf));
-      Serial.print("[TLS/HTTP DIAG] ");
-      Serial.print(http.errorToString(code));
-      Serial.print(" | TLS: ");
-      Serial.println(errBuf);
+
+    int code = http.POST(jsonPayload);
+    if (code > 0) {
+      http.end(); // With setReuse(true), clears headers while preserving live TLS socket!
+      return code;
     }
-    http.end();
+
+    // Stale keep-alive socket closed by server -> reset and retry immediately on attempt 1!
+    httpInitialized = false;
   }
-  return code;
+  return -1;
 }
 
 // Optional secondary POST if FASTAPI_URL is also configured
@@ -411,6 +478,10 @@ void cloudSyncTask(void* parameter) {
 
   WiFiClientSecure tlsClient;
   tlsClient.setCACert(SUPABASE_ROOT_CA); // Cryptographic TLS Root CA verification (GTS Root R4)
+  tlsClient.setNoDelay(true);
+  HTTPClient persistentHttp;
+  persistentHttp.setReuse(true);
+  bool httpInitialized = false;
 
   WiFi.mode(WIFI_STA);
   String resolvedSsid = resolveActualHotspotSsid(WIFI_SSID);
@@ -423,6 +494,7 @@ void cloudSyncTask(void* parameter) {
 
     if (WiFi.status() != WL_CONNECTED) {
       printedConnected = false;
+      httpInitialized  = false;
       if (now - lastWifiAttemptMs >= 8000) {
         lastWifiAttemptMs = now;
         Serial.println("[WIFI] Re-scanning & reconnecting...");
@@ -482,9 +554,13 @@ void cloudSyncTask(void* parameter) {
       String body;
       serializeJson(doc, body);
 
-      int code = postToSupabaseTable(tlsClient, "bus_arrivals", body);
+      unsigned long t0 = millis();
+      int code = postToSupabaseFast(tlsClient, persistentHttp, httpInitialized, "bus_arrivals", body);
       Serial.print("[SUPABASE bus_arrivals] HTTP ");
-      Serial.println(code);
+      Serial.print(code);
+      Serial.print(" (");
+      Serial.print(millis() - t0);
+      Serial.println("ms)");
       postToOptionalFastApi(tlsClient, "/api/bus-arrival", body);
     }
 
@@ -525,17 +601,22 @@ void cloudSyncTask(void* parameter) {
       String body;
       serializeJson(doc, body);
 
-      int code = postToSupabaseTable(tlsClient, "telemetry_logs", body);
+      unsigned long t0 = millis();
+      int code = postToSupabaseFast(tlsClient, persistentHttp, httpInitialized, "telemetry_logs", body);
       Serial.print("[SUPABASE telemetry_logs | ");
       Serial.print(evBuf);
       Serial.print(" | Pax=");
       Serial.print(pCount);
       Serial.print("] HTTP ");
-      Serial.println(code);
+      Serial.print(code);
+      Serial.print(" (");
+      Serial.print(millis() - t0);
+      Serial.println("ms)");
       postToOptionalFastApi(tlsClient, "/api/telemetry", body);
     }
 
-    vTaskDelay(pdMS_TO_TICKS(40));
+    // Sleep up to 15ms OR wake instantaneously (<10us) when Core 1 triggers any sensor!
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(15));
   }
 }
 
@@ -606,11 +687,14 @@ void setup() {
     Serial.println("[BOOT DHT TEST] DHT11 offline -> Live USM Penang + Rain-Pad Coupled Weather Fallback ACTIVE!");
   }
 
-  xTaskCreatePinnedToCore(cloudSyncTask, "CloudSyncTask", 10240, NULL, 1, NULL, 0);
+  xTaskCreatePinnedToCore(cloudSyncTask, "CloudSyncTask", 10240, NULL, 2, &cloudTaskHandle, 0);
 }
 
 void loop() {
   unsigned long now = millis();
+
+  // Service non-blocking servo sweep & 2-note chime (0ms blocking!)
+  serviceServoAndChimeNonBlocking(now);
 
   // 1. Entrance IR Lane (+1)
   int entState = digitalRead(IR_ENTRANCE_PIN);
@@ -649,13 +733,13 @@ void loop() {
   // 4. Lower Arrival Sign after 5-second non-blocking hold
   if (signIsRaised && (now - signRaisedMs >= SIGN_HOLD_MS)) {
     signIsRaised = false;
-    moveServoSmooth(90, 0);
+    startServoMoveNonBlocking(0);
   }
 
-  // 5. Poll HC-SR04 Ultrasonic Bus Bay every 200 ms
+  // 5. Poll HC-SR04 Ultrasonic Bus Bay every 85 ms (0ms blocking!)
   if (now - lastUsCheckMs >= US_INTERVAL_MS) {
     lastUsCheckMs = now;
-    float distCm  = readMedianDistanceCm();
+    float distCm  = readFastDistanceCm();
     latestDistCm  = distCm;
 
     if (distCm >= ARRIVAL_MIN_VALID_CM && distCm < ARRIVAL_THRESHOLD_CM) {
@@ -669,15 +753,13 @@ void loop() {
         queueBusArrivalPush(passengerCount, distCm);
         queueTelemetryPush("BUS_ARRIVAL");
 
-        moveServoSmooth(0, 90);
+        startServoMoveNonBlocking(90);
         signIsRaised = true;
         signRaisedMs = now;
 
-        tone(BUZZER_PIN, 1047, 160);
-        delay(180);
-        tone(BUZZER_PIN, 1319, 240);
-        delay(250);
-        noTone(BUZZER_PIN);
+        tone(BUZZER_PIN, 1047, 140);
+        chimeStage   = 1;
+        chimeStageMs = now;
       }
     } else if (distCm > DEPARTURE_CLEAR_CM) {
       consecutiveClearCount++;

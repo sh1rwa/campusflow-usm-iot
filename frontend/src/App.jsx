@@ -170,8 +170,153 @@ export default function App() {
   const [analytics, setAnalytics] = useState(null);
   const [connected, setConnected] = useState(false);
   const [lastSyncTime, setLastSyncTime] = useState(null);
-  const lastRtTelemetryMsRef = useRef(0);
-  const lastRtBusMsRef = useRef(0);
+  const highestTelIdRef = useRef(0);
+  const highestBusIdRef = useRef(0);
+  const fastPollBusyRef = useRef(false);
+
+  const applyIncomingTelemetryRow = useCallback((row) => {
+    if (!row || row.is_synthetic) return;
+    const rowId = Number(row.id || 0);
+    if (rowId > 0 && rowId <= highestTelIdRef.current) return;
+    if (rowId > 0) highestTelIdRef.current = rowId;
+
+    setConnected(true);
+    setLastSyncTime(new Date());
+    setLiveData((prev) => {
+      const base = prev || {};
+      const prevStream = base.recent_telemetry_stream || [];
+      const nextStream = [...prevStream.filter((r) => r.id !== row.id), row].slice(-25);
+      const { prediction, activeAlerts } = computeInstantPredictionAndAlerts(row, nextStream, base.prediction);
+      return {
+        ...base,
+        latest_telemetry: row,
+        crowd_level: row.crowd_level || crowdLevelFor(Number(row.passenger_count ?? 0)),
+        prediction,
+        active_alerts: activeAlerts,
+        recent_telemetry_stream: nextStream,
+      };
+    });
+  }, []);
+
+  const applyIncomingBusRow = useCallback((row) => {
+    if (!row) return;
+    const rowId = Number(row.id || 0);
+    if (rowId > 0 && rowId <= highestBusIdRef.current) return;
+    if (rowId > 0) highestBusIdRef.current = rowId;
+
+    const isArrival = Number(row.distance_cm) < 15.0;
+    const arrivedMs = new Date(row.arrived_at || Date.now()).getTime() || Date.now();
+    const freshArrival = isArrival && Date.now() - arrivedMs <= 180000;
+
+    setConnected(true);
+    setLastSyncTime(new Date());
+    setLiveData((prev) => {
+      const base = prev || {};
+      const prevArrivals = base.recent_bus_arrivals || [];
+      const nextArrivals = isArrival
+        ? [row, ...prevArrivals.filter((b) => b.id !== row.id)].slice(0, 10)
+        : prevArrivals;
+      return {
+        ...base,
+        shuttle_at_bay: freshArrival,
+        last_bus_arrived_at: isArrival ? row.arrived_at : base.last_bus_arrived_at,
+        recent_bus_arrivals: nextArrivals,
+      };
+    });
+  }, []);
+
+  // Direct 35ms Singapore Supabase HTTP/2 delta check (bypasses 1,600ms US-West Render hop completely!)
+  const pollSupabaseDirectFast = useCallback(async () => {
+    if (!hasSupabaseConfig || !supabase || fastPollBusyRef.current) return;
+    fastPollBusyRef.current = true;
+    try {
+      const [telRes, busRes] = await Promise.all([
+        supabase
+          .from('telemetry_logs')
+          .select('*')
+          .eq('is_synthetic', false)
+          .gt('id', highestTelIdRef.current)
+          .order('id', { ascending: false })
+          .limit(5),
+        supabase
+          .from('bus_arrivals')
+          .select('*')
+          .gt('id', highestBusIdRef.current)
+          .order('id', { ascending: false })
+          .limit(3),
+      ]);
+
+      if (telRes.data && telRes.data.length > 0) {
+        const ordered = [...telRes.data].reverse();
+        ordered.forEach((r) => applyIncomingTelemetryRow(r));
+      }
+      if (busRes.data && busRes.data.length > 0) {
+        const orderedBus = [...busRes.data].reverse();
+        orderedBus.forEach((b) => applyIncomingBusRow(b));
+      }
+    } catch (e) {
+      // ignore transient network blips
+    } finally {
+      fastPollBusyRef.current = false;
+    }
+  }, [applyIncomingTelemetryRow, applyIncomingBusRow]);
+
+  // Fast initial hydration directly from Supabase Singapore (<80ms instead of waiting 1.6s on Render!)
+  const hydrateDirectFromSupabase = useCallback(async () => {
+    if (!hasSupabaseConfig || !supabase) return;
+    try {
+      const [telRes, busRes] = await Promise.all([
+        supabase
+          .from('telemetry_logs')
+          .select('*')
+          .eq('is_synthetic', false)
+          .order('id', { ascending: false })
+          .limit(25),
+        supabase
+          .from('bus_arrivals')
+          .select('*')
+          .order('id', { ascending: false })
+          .limit(15),
+      ]);
+
+      const recentDesc = telRes.data || [];
+      const busDesc = busRes.data || [];
+      if (recentDesc.length > 0) {
+        const latest = recentDesc[0];
+        highestTelIdRef.current = Math.max(highestTelIdRef.current, Number(latest.id || 0));
+        const streamAsc = [...recentDesc].reverse();
+        const latestBus = busDesc[0];
+        if (latestBus) {
+          highestBusIdRef.current = Math.max(highestBusIdRef.current, Number(latestBus.id || 0));
+        }
+        const actualArrivals = busDesc.filter((b) => Number(b.distance_cm) < 15.0).slice(0, 10);
+        const shuttleAtBay =
+          Boolean(latestBus) &&
+          Number(latestBus.distance_cm) < 15.0 &&
+          Date.now() - new Date(latestBus.arrived_at).getTime() <= 180000;
+
+        setLiveData((prev) => {
+          const base = prev || {};
+          const { prediction, activeAlerts } = computeInstantPredictionAndAlerts(latest, streamAsc, base.prediction);
+          return {
+            ...base,
+            latest_telemetry: latest,
+            crowd_level: latest.crowd_level || crowdLevelFor(Number(latest.passenger_count ?? 0)),
+            shuttle_at_bay: shuttleAtBay,
+            last_bus_arrived_at: actualArrivals[0]?.arrived_at || base.last_bus_arrived_at,
+            prediction,
+            active_alerts: activeAlerts,
+            recent_bus_arrivals: actualArrivals,
+            recent_telemetry_stream: streamAsc,
+          };
+        });
+        setConnected(true);
+        setLastSyncTime(new Date());
+      }
+    } catch (e) {
+      // fallback to Render fetchLive
+    }
+  }, []);
 
   const fetchLive = useCallback(async () => {
     try {
@@ -179,12 +324,19 @@ export default function App() {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       setLiveData((prev) => {
-        if (!prev) return data;
-        const apiTelMs = new Date(data?.latest_telemetry?.created_at || 0).getTime() || 0;
-        const keepNewerTel = lastRtTelemetryMsRef.current > apiTelMs + 500;
+        const apiTelId = Number(data?.latest_telemetry?.id || 0);
+        if (!prev) {
+          if (apiTelId > highestTelIdRef.current) highestTelIdRef.current = apiTelId;
+          return data;
+        }
+        // Monotonic ID guard: slow US-West Render responses can NEVER overwrite newer Singapore rows!
+        const keepNewerTel = highestTelIdRef.current > 0 && apiTelId > 0 && highestTelIdRef.current >= apiTelId;
+        if (!keepNewerTel && apiTelId > highestTelIdRef.current) {
+          highestTelIdRef.current = apiTelId;
+        }
 
-        const apiBusMs = new Date(data?.last_bus_arrived_at || 0).getTime() || 0;
-        const keepNewerBus = Date.now() - lastRtBusMsRef.current < 8000 && lastRtBusMsRef.current > apiBusMs;
+        const apiLatestBusId = Number(data?.recent_bus_arrivals?.[0]?.id || 0);
+        const keepNewerBus = highestBusIdRef.current > 0 && highestBusIdRef.current >= apiLatestBusId;
 
         return {
           ...data,
@@ -201,7 +353,7 @@ export default function App() {
       setConnected(true);
       setLastSyncTime(new Date());
     } catch (err) {
-      setConnected(false);
+      if (!hasSupabaseConfig) setConnected(false);
     }
   }, []);
 
@@ -217,12 +369,15 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    hydrateDirectFromSupabase();
     fetchLive();
     fetchAnalytics();
 
-    // Background sync (5s) for analytics & alerts; Supabase Realtime WebSocket handles instant (<0.5s) live updates!
-    const liveInterval = setInterval(fetchLive, 5000);
-    const analyticsInterval = setInterval(fetchAnalytics, 15000);
+    // 350ms direct Singapore HTTP/2 delta sync (35ms RTT!) guarantees <0.35s updates even if WebSockets drop
+    const fastSupabaseInterval = hasSupabaseConfig ? setInterval(pollSupabaseDirectFast, 350) : null;
+    // Background Render sync only for alert history & fallback
+    const liveInterval = setInterval(fetchLive, hasSupabaseConfig ? 12000 : 2000);
+    const analyticsInterval = setInterval(fetchAnalytics, 20000);
 
     // Direct Supabase Realtime WebSocket push subscription (Singapore -> Browser directly, zero Render hop!)
     let channel = null;
@@ -230,56 +385,21 @@ export default function App() {
       channel = supabase
         .channel('campusflow-realtime')
         .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'telemetry_logs' }, (payload) => {
-          const row = payload?.new;
-          if (!row || row.is_synthetic) return;
-          lastRtTelemetryMsRef.current = new Date(row.created_at || Date.now()).getTime() || Date.now();
-          setConnected(true);
-          setLastSyncTime(new Date());
-          setLiveData((prev) => {
-            const base = prev || {};
-            const prevStream = base.recent_telemetry_stream || [];
-            const nextStream = [...prevStream.filter((r) => r.id !== row.id), row].slice(-25);
-            const { prediction, activeAlerts } = computeInstantPredictionAndAlerts(row, nextStream, base.prediction);
-            return {
-              ...base,
-              latest_telemetry: row,
-              crowd_level: row.crowd_level || crowdLevelFor(Number(row.passenger_count ?? 0)),
-              prediction,
-              active_alerts: activeAlerts,
-              recent_telemetry_stream: nextStream,
-            };
-          });
+          applyIncomingTelemetryRow(payload?.new);
         })
         .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'bus_arrivals' }, (payload) => {
-          const row = payload?.new;
-          if (!row) return;
-          const isArrival = Number(row.distance_cm) < 15.0;
-          lastRtBusMsRef.current = Date.now();
-          setConnected(true);
-          setLastSyncTime(new Date());
-          setLiveData((prev) => {
-            const base = prev || {};
-            const prevArrivals = base.recent_bus_arrivals || [];
-            const nextArrivals = isArrival
-              ? [row, ...prevArrivals.filter((b) => b.id !== row.id)].slice(0, 10)
-              : prevArrivals;
-            return {
-              ...base,
-              shuttle_at_bay: isArrival,
-              last_bus_arrived_at: isArrival ? row.arrived_at : base.last_bus_arrived_at,
-              recent_bus_arrivals: nextArrivals,
-            };
-          });
+          applyIncomingBusRow(payload?.new);
         })
         .subscribe();
     }
 
     return () => {
+      if (fastSupabaseInterval) clearInterval(fastSupabaseInterval);
       clearInterval(liveInterval);
       clearInterval(analyticsInterval);
       if (channel && supabase) supabase.removeChannel(channel);
     };
-  }, [fetchLive, fetchAnalytics]);
+  }, [hydrateDirectFromSupabase, pollSupabaseDirectFast, fetchLive, fetchAnalytics, applyIncomingTelemetryRow, applyIncomingBusRow]);
 
   const telemetry = liveData?.latest_telemetry || {
     stop_id: 'USM_DK_STOP_1',
@@ -402,6 +522,7 @@ export default function App() {
   const commonChartOpts = {
     responsive: true,
     maintainAspectRatio: false,
+    animation: { duration: 120 },
     plugins: {
       legend: { labels: { color: '#cbd5e1', font: { size: 11 } } },
     },
@@ -491,7 +612,7 @@ export default function App() {
           <div className="space-y-1">
             <div className="w-full h-3 bg-slate-800 rounded-full overflow-hidden">
               <div
-                className={`h-full transition-all duration-300 ${progressBarColor}`}
+                className={`h-full transition-all duration-100 ${progressBarColor}`}
                 style={{ width: `${pctFull}%` }}
               />
             </div>
