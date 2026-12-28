@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: campusflow-api
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    plan: free
+    envVars:
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_KEY
+        sync: false
+      - key: IOT_API_KEY
+        value: campusflow-usm-secret-2027
+      - key: STOP_ID
+        value: USM_DK_STOP_1
+      - key: MAX_CAPACITY
+        value: "10"

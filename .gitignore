@@ -1,0 +1,19 @@
+# Secrets — NEVER commit real Wi-Fi passwords or API/Supabase keys!
+.env
+.env.local
+.env.*.local
+firmware/**/config.h
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Node / React
+node_modules/
+frontend/dist/
+
+# OS / Editor
+.DS_Store
+Thumbs.db

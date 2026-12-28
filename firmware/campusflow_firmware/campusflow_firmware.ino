@@ -1,0 +1,597 @@
+// ============================================================================
+// CampusFlow (CPC357) — Production Dual-Core Wi-Fi + Supabase Cloud Firmware
+// Board: Cytron Maker Feather AIoT S3 (ESP32-S3 Dual-Core)
+//
+// Architecture:
+//   - Core 1 (loop): Deterministic non-blocking edge sensing & actuation
+//     (2x IR passenger lanes, HC-SR04 ultrasonic bus bay, DHT11, MH-RD rain,
+//      3x Traffic-Light LEDs, SG90 arrival sign servo, onboard buzzer & #3 reset).
+//   - Core 0 (cloudSyncTask): Asynchronous Wi-Fi auto-reconnect & TLS HTTPS
+//     JSON pushes directly to Supabase Cloud PostgreSQL (and optional FastAPI)
+//     so Wi-Fi/TLS never blocks IR passenger counting by even 1 millisecond!
+// ============================================================================
+
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <ESP32Servo.h>
+#include <time.h>
+
+#if __has_include("config.h")
+  #include "config.h"
+#else
+  #include "config.example.h"
+#endif
+
+// --- Verified Hardware Pinout (Cytron Maker Feather AIoT S3) ---
+const int IR_ENTRANCE_PIN = 4;   // Printed A4
+const int IR_EXIT_PIN     = 5;   // Printed A3
+const int TRIG_PIN        = 6;   // Printed A2
+const int ECHO_PIN        = 7;   // Printed A5
+const int DHT_PIN         = 8;   // Printed MO
+const int RAIN_AO_PIN     = 17;  // Printed SCK
+const int SERVO_PIN       = 18;  // Printed MI (5V power on USB pin j7)
+
+const int LED_GREEN_PIN   = 15;  // Printed TX (0-3 pax)
+const int LED_YELLOW_PIN  = 16;  // Printed RX (4-6 pax)
+const int LED_RED_PIN     = 21;  // Printed 21 (7+ pax)
+const int LED_ONBOARD_RED = 2;   // Onboard #2 LED mirror
+
+const int USER_BTN_PIN    = 3;   // Onboard #3 USER button (Demo Reset)
+const int EXT_RST_PIN     = 14;  // Optional external reset button
+const int BUZZER_PIN      = 12;  // Onboard piezo buzzer
+
+// --- Timings & Thresholds ---
+const unsigned long IR_COOLDOWN_MS      = 400;
+const unsigned long US_INTERVAL_MS      = 250;
+const unsigned long RAIN_INTERVAL_MS    = 1000;
+const unsigned long DHT_INTERVAL_MS     = 5000;
+const unsigned long ARRIVAL_COOLDOWN_MS = 10000;
+const unsigned long SIGN_HOLD_MS        = 5000;
+const unsigned long HEARTBEAT_PUSH_MS   = 10000;
+
+const float ARRIVAL_THRESHOLD_CM        = 8.0f;
+const float DEPARTURE_CLEAR_CM          = 15.0f;
+const int   RAIN_DETECTED_THRESHOLD     = 2600;
+
+// --- Shared Telemetry State (Core 1 -> Core 0) ---
+portMUX_TYPE stateMux = portMUX_INITIALIZER_UNLOCKED;
+
+volatile int   sharedPaxCount   = 0;
+volatile float sharedTempC      = 25.0f;
+volatile float sharedHumidPct   = 62.0f;
+volatile int   sharedRainAdc    = 4095;
+volatile bool  sharedIsRaining  = false;
+volatile bool  telemetryDirty   = true;
+char           sharedEvent[24]  = "BOOT";
+
+volatile bool  busArrivalPending = false;
+volatile int   busWaitingSnap    = 0;
+volatile float busDistSnap       = 5.0f;
+
+// --- Core 1 Local Edge State ---
+Servo arrivalServo;
+
+int   passengerCount = 0;
+float latestTempC    = 25.0f;
+float latestHumid    = 62.0f;
+int   latestRainAdc  = 4095;
+bool  isRaining      = false;
+
+int lastEntranceState = HIGH;
+int lastExitState     = HIGH;
+int lastUserBtnState  = HIGH;
+int lastExtRstState   = HIGH;
+
+unsigned long lastEntranceMs = 0;
+unsigned long lastExitMs     = 0;
+unsigned long lastResetMs    = 0;
+unsigned long lastUsCheckMs  = 0;
+unsigned long lastRainMs     = 0;
+unsigned long lastDhtMs      = 0;
+unsigned long lastArrivalMs  = 0;
+
+int  consecutiveCloseCount = 0;
+int  consecutiveClearCount = 0;
+bool bayArmedForNextBus    = true;
+bool signIsRaised          = false;
+unsigned long signRaisedMs = 0;
+
+const char* crowdLevelFor(int count) {
+  if (count <= 3) return "LOW";
+  if (count <= 6) return "MEDIUM";
+  return "HIGH";
+}
+
+void queueTelemetryPush(const char* eventName) {
+  portENTER_CRITICAL(&stateMux);
+  sharedPaxCount  = passengerCount;
+  sharedTempC     = latestTempC;
+  sharedHumidPct  = latestHumid;
+  sharedRainAdc   = latestRainAdc;
+  sharedIsRaining = isRaining;
+  strncpy(sharedEvent, eventName, sizeof(sharedEvent) - 1);
+  sharedEvent[sizeof(sharedEvent) - 1] = '\0';
+  telemetryDirty  = true;
+  portEXIT_CRITICAL(&stateMux);
+}
+
+void queueBusArrivalPush(int waitingBefore, float distCm) {
+  portENTER_CRITICAL(&stateMux);
+  busWaitingSnap    = waitingBefore;
+  busDistSnap       = distCm;
+  busArrivalPending = true;
+  portEXIT_CRITICAL(&stateMux);
+}
+
+// --- Precision ESP32-S3 Microsecond DHT11 Reader ---
+int readDht11Direct(int pin, float &outTempC, float &outHumPct) {
+  pinMode(pin, INPUT_PULLUP);
+  delay(2);
+  if (digitalRead(pin) == LOW) return -1;
+
+  pinMode(pin, OUTPUT);
+  digitalWrite(pin, LOW);
+  delay(20);
+
+  noInterrupts();
+  digitalWrite(pin, HIGH);
+  delayMicroseconds(25);
+  pinMode(pin, INPUT_PULLUP);
+
+  uint32_t tStart = micros();
+  while (digitalRead(pin) == HIGH) {
+    if (micros() - tStart > 150) { interrupts(); return -2; }
+  }
+  tStart = micros();
+  while (digitalRead(pin) == LOW) {
+    if (micros() - tStart > 150) { interrupts(); return -3; }
+  }
+  tStart = micros();
+  while (digitalRead(pin) == HIGH) {
+    if (micros() - tStart > 150) { interrupts(); return -3; }
+  }
+
+  uint8_t data[5] = {0, 0, 0, 0, 0};
+  for (int i = 0; i < 40; i++) {
+    tStart = micros();
+    while (digitalRead(pin) == LOW) {
+      if (micros() - tStart > 120) { interrupts(); return -3; }
+    }
+    uint32_t highStart = micros();
+    while (digitalRead(pin) == HIGH) {
+      if (micros() - highStart > 140) { interrupts(); return -3; }
+    }
+    data[i / 8] <<= 1;
+    if ((micros() - highStart) > 45) data[i / 8] |= 1;
+  }
+  interrupts();
+
+  if (data[4] != ((data[0] + data[1] + data[2] + data[3]) & 0xFF)) return -4;
+  outHumPct = (float)data[0] + ((float)data[1] * 0.1f);
+  outTempC  = (float)data[2] + ((float)data[3] * 0.1f);
+  return 0;
+}
+
+void updateCrowdingLeds() {
+  bool low  = (passengerCount <= 3);
+  bool med  = (passengerCount >= 4 && passengerCount <= 6);
+  bool high = (passengerCount >= 7);
+
+  digitalWrite(LED_GREEN_PIN,   low  ? HIGH : LOW);
+  digitalWrite(LED_YELLOW_PIN,  med  ? HIGH : LOW);
+  digitalWrite(LED_RED_PIN,     high ? HIGH : LOW);
+  digitalWrite(LED_ONBOARD_RED, high ? HIGH : LOW);
+}
+
+void moveServoSmooth(int fromAngle, int toAngle) {
+  arrivalServo.attach(SERVO_PIN, 500, 2400);
+  int step = (toAngle > fromAngle) ? 3 : -3;
+  for (int pos = fromAngle; (step > 0) ? (pos <= toAngle) : (pos >= toAngle); pos += step) {
+    arrivalServo.write(pos);
+    delay(15);
+  }
+  arrivalServo.write(toAngle);
+  delay(80);
+  arrivalServo.detach();
+}
+
+float readSinglePingCm() {
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+  unsigned long duration = pulseIn(ECHO_PIN, HIGH, 25000);
+  if (duration == 0) return 999.0f;
+  return (duration * 0.0343f) / 2.0f;
+}
+
+float readMedianDistanceCm() {
+  float a = readSinglePingCm(); delay(4);
+  float b = readSinglePingCm(); delay(4);
+  float c = readSinglePingCm();
+  if (a > b) { float t = a; a = b; b = t; }
+  if (b > c) { float t = b; b = c; c = t; }
+  if (a > b) { float t = a; a = b; b = t; }
+  return b;
+}
+
+// --- Direct TLS HTTPS POST to Supabase Cloud REST API (Runs on Core 0) ---
+int postToSupabaseTable(WiFiClientSecure &tlsClient, const char* tableName, const String& jsonPayload) {
+  String url = String(SUPABASE_URL) + "/rest/v1/" + String(tableName);
+  HTTPClient http;
+  int code = -1;
+  if (http.begin(tlsClient, url)) {
+    http.setTimeout(8000);
+    http.addHeader("Content-Type", "application/json");
+    http.addHeader("apikey", SUPABASE_KEY);
+    http.addHeader("Authorization", String("Bearer ") + String(SUPABASE_KEY));
+    http.addHeader("Prefer", "return=minimal");
+    code = http.POST(jsonPayload);
+    if (code < 0) {
+      char errBuf[128] = {0};
+      tlsClient.lastError(errBuf, sizeof(errBuf));
+      Serial.print("[TLS/HTTP DIAG] ");
+      Serial.print(http.errorToString(code));
+      Serial.print(" | TLS: ");
+      Serial.println(errBuf);
+    }
+    http.end();
+  }
+  return code;
+}
+
+// Optional secondary POST if FASTAPI_URL is also configured
+void postToOptionalFastApi(WiFiClientSecure &tlsClient, const char* path, const String& jsonPayload) {
+  String base = String(FASTAPI_URL);
+  if (base.length() < 8) return;
+  String url = base + String(path);
+  HTTPClient http;
+  if (url.startsWith("https://")) {
+    if (http.begin(tlsClient, url)) {
+      http.setTimeout(5000);
+      http.addHeader("Content-Type", "application/json");
+      http.addHeader("X-API-Key", IOT_API_KEY);
+      http.POST(jsonPayload);
+      http.end();
+    }
+  } else {
+    WiFiClient plain;
+    if (http.begin(plain, url)) {
+      http.setTimeout(3500);
+      http.addHeader("Content-Type", "application/json");
+      http.addHeader("X-API-Key", IOT_API_KEY);
+      http.POST(jsonPayload);
+      http.end();
+    }
+  }
+}
+
+// --- Pinned Root CA Certificate for Supabase Cloud (Google Trust Services GTS Root R4, valid until 2036) ---
+// Prevents Man-in-the-Middle (MITM) spoofing on public/campus Wi-Fi networks!
+static const char SUPABASE_ROOT_CA[] PROGMEM = R"EOF(
+-----BEGIN CERTIFICATE-----
+MIICCTCCAY6gAwIBAgINAgPlwGjvYxqccpBQUjAKBggqhkjOPQQDAzBHMQswCQYD
+VQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEUMBIG
+A1UEAxMLR1RTIFJvb3QgUjQwHhcNMTYwNjIyMDAwMDAwWhcNMzYwNjIyMDAwMDAw
+WjBHMQswCQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2Vz
+IExMQzEUMBIGA1UEAxMLR1RTIFJvb3QgUjQwdjAQBgcqhkjOPQIBBgUrgQQAIgNi
+AATzdHOnaItgrkO4NcWBMHtLSZ37wWHO5t5GvWvVYRg1rkDdc/eJkTBa6zzuhXyi
+QHY7qca4R9gq55KRanPpsXI5nymfopjTX15YhmUPoYRlBtHci8nHc8iMai/lxKvR
+HYqjQjBAMA4GA1UdDwEB/wQEAwIBhjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQW
+BBSATNbrdP9JNqPV2Py1PsVq8JQdjDAKBggqhkjOPQQDAwNpADBmAjEA6ED/g94D
+9J+uHXqnLrmvT/aDHQ4thQEd0dlq7A/Cr8deVl5c1RxYIigL9zC2L7F8AjEA8GE8
+p/SgguMh1YQdc4acLa/KNJvxn7kjNuK8YAOdgLOaVsjh4rsUecrNIdSUtUlD
+-----END CERTIFICATE-----
+)EOF";
+
+// Normalize Apple iPhone curly apostrophe (UTF-8 E2 80 99) -> ASCII straight apostrophe (')
+String normalizeSsidForMatch(String s) {
+  s.replace("\xE2\x80\x99", "'");
+  s.replace("\xE2\x80\x98", "'");
+  s.trim();
+  s.toLowerCase();
+  return s;
+}
+
+// Scan 2.4GHz Wi-Fi so iPhone hotspots with curly apostrophes ("SA’s iPhone 14") connect cleanly!
+String resolveActualHotspotSsid(const char* targetSsid) {
+  String wanted = normalizeSsidForMatch(String(targetSsid));
+  int n = WiFi.scanNetworks();
+  if (n > 0) {
+    for (int i = 0; i < n; i++) {
+      String found = WiFi.SSID(i);
+      if (normalizeSsidForMatch(found) == wanted) {
+        Serial.print("[WIFI] Matched 2.4GHz hotspot: ");
+        Serial.print(found);
+        Serial.print(" (RSSI ");
+        Serial.print(WiFi.RSSI(i));
+        Serial.println(" dBm)");
+        WiFi.scanDelete();
+        return found;
+      }
+    }
+    Serial.print("[WIFI] Hotspot not seen yet among ");
+    Serial.print(n);
+    Serial.println(" 2.4GHz networks (make sure iPhone 'Maximize Compatibility' is ON!).");
+    WiFi.scanDelete();
+  }
+  return String(targetSsid);
+}
+
+// --- Core 0 Background Task: Wi-Fi Auto-Reconnect + Pinned-TLS Supabase Sync ---
+void cloudSyncTask(void* parameter) {
+  unsigned long lastWifiAttemptMs = 0;
+  unsigned long lastCloudPushMs   = 0;
+  bool printedConnected           = false;
+
+  WiFiClientSecure tlsClient;
+  tlsClient.setCACert(SUPABASE_ROOT_CA); // Cryptographic TLS Root CA verification (GTS Root R4)
+
+  WiFi.mode(WIFI_STA);
+  String resolvedSsid = resolveActualHotspotSsid(WIFI_SSID);
+  WiFi.begin(resolvedSsid.c_str(), WIFI_PASSWORD);
+  Serial.print("[WIFI CORE 0] Joining 2.4GHz Wi-Fi: ");
+  Serial.println(resolvedSsid);
+
+  for (;;) {
+    unsigned long now = millis();
+
+    if (WiFi.status() != WL_CONNECTED) {
+      printedConnected = false;
+      if (now - lastWifiAttemptMs >= 8000) {
+        lastWifiAttemptMs = now;
+        Serial.println("[WIFI] Re-scanning & reconnecting...");
+        WiFi.disconnect();
+        resolvedSsid = resolveActualHotspotSsid(WIFI_SSID);
+        WiFi.begin(resolvedSsid.c_str(), WIFI_PASSWORD);
+      }
+      vTaskDelay(pdMS_TO_TICKS(250));
+      continue;
+    }
+
+    if (!printedConnected) {
+      printedConnected = true;
+      Serial.print(">>> [WIFI CONNECTED] IP Address: ");
+      Serial.println(WiFi.localIP());
+      // Sync real UTC clock via NTP so X.509 TLS certificate dates validate cleanly!
+      configTime(0, 0, "pool.ntp.org", "time.google.com");
+      unsigned long ntpStart = millis();
+      while (time(nullptr) < 1700000000 && (millis() - ntpStart < 5000)) {
+        vTaskDelay(pdMS_TO_TICKS(200));
+      }
+      Serial.print("[NTP TIME SYNC] Epoch: ");
+      Serial.println((long)time(nullptr));
+    }
+
+    // 1. Immediate Shuttle Bus Arrival Cloud Push
+    bool  doBusPush = false;
+    int   snapWait  = 0;
+    float snapDist  = 0.0f;
+
+    portENTER_CRITICAL(&stateMux);
+    if (busArrivalPending) {
+      doBusPush         = true;
+      snapWait          = busWaitingSnap;
+      snapDist          = busDistSnap;
+      busArrivalPending = false;
+    }
+    portEXIT_CRITICAL(&stateMux);
+
+    if (doBusPush) {
+      JsonDocument doc;
+      doc["stop_id"]                 = STOP_ID;
+      doc["waiting_before_boarding"] = snapWait;
+      doc["distance_cm"]             = serialized(String(snapDist, 1));
+      String body;
+      serializeJson(doc, body);
+
+      int code = postToSupabaseTable(tlsClient, "bus_arrivals", body);
+      Serial.print("[SUPABASE bus_arrivals] HTTP ");
+      Serial.println(code);
+      postToOptionalFastApi(tlsClient, "/api/bus-arrival", body);
+    }
+
+    // 2. Immediate Event Telemetry Push OR 10-second Heartbeat
+    bool  doTelemetry = false;
+    int   pCount = 0, rAdc = 4095;
+    float tC = 25.0f, hPct = 62.0f;
+    bool  rain = false;
+    char  evBuf[24] = "HEARTBEAT";
+
+    portENTER_CRITICAL(&stateMux);
+    if (telemetryDirty || (now - lastCloudPushMs >= HEARTBEAT_PUSH_MS)) {
+      doTelemetry = true;
+      pCount      = sharedPaxCount;
+      tC          = sharedTempC;
+      hPct        = sharedHumidPct;
+      rAdc        = sharedRainAdc;
+      rain        = sharedIsRaining;
+      if (telemetryDirty) {
+        strncpy(evBuf, sharedEvent, sizeof(evBuf) - 1);
+      }
+      telemetryDirty = false;
+    }
+    portEXIT_CRITICAL(&stateMux);
+
+    if (doTelemetry) {
+      lastCloudPushMs = now;
+      JsonDocument doc;
+      doc["stop_id"]         = STOP_ID;
+      doc["passenger_count"] = pCount;
+      doc["crowd_level"]     = crowdLevelFor(pCount);
+      doc["temperature_c"]   = serialized(String(tC, 1));
+      doc["humidity_pct"]    = serialized(String(hPct, 1));
+      doc["rain_adc"]        = rAdc;
+      doc["is_raining"]      = rain;
+      doc["is_synthetic"]    = false;
+
+      String body;
+      serializeJson(doc, body);
+
+      int code = postToSupabaseTable(tlsClient, "telemetry_logs", body);
+      Serial.print("[SUPABASE telemetry_logs | ");
+      Serial.print(evBuf);
+      Serial.print(" | Pax=");
+      Serial.print(pCount);
+      Serial.print("] HTTP ");
+      Serial.println(code);
+      postToOptionalFastApi(tlsClient, "/api/telemetry", body);
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(40));
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  ESP32PWM::allocateTimer(2);
+
+  pinMode(IR_ENTRANCE_PIN, INPUT);
+  pinMode(IR_EXIT_PIN,     INPUT);
+  pinMode(TRIG_PIN,        OUTPUT);
+  pinMode(ECHO_PIN,        INPUT);
+  pinMode(RAIN_AO_PIN,     INPUT);
+
+  pinMode(LED_GREEN_PIN,   OUTPUT);
+  pinMode(LED_YELLOW_PIN,  OUTPUT);
+  pinMode(LED_RED_PIN,     OUTPUT);
+  pinMode(LED_ONBOARD_RED, OUTPUT);
+
+  pinMode(USER_BTN_PIN,    INPUT_PULLUP);
+  pinMode(EXT_RST_PIN,     INPUT_PULLUP);
+  pinMode(BUZZER_PIN,      OUTPUT);
+
+  digitalWrite(TRIG_PIN, LOW);
+
+  arrivalServo.attach(SERVO_PIN, 500, 2400);
+  arrivalServo.write(0);
+  delay(300);
+  arrivalServo.detach();
+
+  updateCrowdingLeds();
+
+  tone(BUZZER_PIN, 1047, 120);
+  delay(140);
+  tone(BUZZER_PIN, 1319, 160);
+  delay(180);
+  noTone(BUZZER_PIN);
+
+  Serial.println("==========================================================");
+  Serial.println("CampusFlow Production Firmware (Dual-Core + Supabase TLS)");
+  Serial.println("==========================================================");
+
+  xTaskCreatePinnedToCore(cloudSyncTask, "CloudSyncTask", 10240, NULL, 1, NULL, 0);
+}
+
+void loop() {
+  unsigned long now = millis();
+
+  // 1. Entrance IR Lane (+1)
+  int entState = digitalRead(IR_ENTRANCE_PIN);
+  if (entState == LOW && lastEntranceState == HIGH && (now - lastEntranceMs >= IR_COOLDOWN_MS)) {
+    passengerCount++;
+    lastEntranceMs = now;
+    updateCrowdingLeds();
+    queueTelemetryPush("ENTRANCE");
+  }
+  lastEntranceState = entState;
+
+  // 2. Exit IR Lane (-1, clamped >= 0)
+  int extState = digitalRead(IR_EXIT_PIN);
+  if (extState == LOW && lastExitState == HIGH && (now - lastExitMs >= IR_COOLDOWN_MS)) {
+    if (passengerCount > 0) passengerCount--;
+    lastExitMs = now;
+    updateCrowdingLeds();
+    queueTelemetryPush("EXIT");
+  }
+  lastExitState = extState;
+
+  // 3. Demo Reset Button (Onboard #3 USER button or GPIO 14)
+  int userState = digitalRead(USER_BTN_PIN);
+  int extRst    = digitalRead(EXT_RST_PIN);
+  if (((userState == LOW && lastUserBtnState == HIGH) || (extRst == LOW && lastExtRstState == HIGH)) &&
+      (now - lastResetMs >= 400)) {
+    lastResetMs    = now;
+    passengerCount = 0;
+    updateCrowdingLeds();
+    tone(BUZZER_PIN, 880, 100);
+    queueTelemetryPush("RESET");
+  }
+  lastUserBtnState = userState;
+  lastExtRstState  = extRst;
+
+  // 4. Lower Arrival Sign after 5-second non-blocking hold
+  if (signIsRaised && (now - signRaisedMs >= SIGN_HOLD_MS)) {
+    signIsRaised = false;
+    moveServoSmooth(90, 0);
+  }
+
+  // 5. Poll HC-SR04 Ultrasonic Bus Bay every 250 ms
+  if (now - lastUsCheckMs >= US_INTERVAL_MS) {
+    lastUsCheckMs = now;
+    float distCm  = readMedianDistanceCm();
+
+    if (distCm < ARRIVAL_THRESHOLD_CM) {
+      consecutiveCloseCount++;
+      consecutiveClearCount = 0;
+      bool cooldownOk = (lastArrivalMs == 0) || (now - lastArrivalMs >= ARRIVAL_COOLDOWN_MS);
+      if (consecutiveCloseCount >= 2 && bayArmedForNextBus && cooldownOk) {
+        bayArmedForNextBus = false;
+        lastArrivalMs      = now;
+
+        queueBusArrivalPush(passengerCount, distCm);
+        queueTelemetryPush("BUS_ARRIVAL");
+
+        moveServoSmooth(0, 90);
+        signIsRaised = true;
+        signRaisedMs = now;
+
+        tone(BUZZER_PIN, 1047, 160);
+        delay(180);
+        tone(BUZZER_PIN, 1319, 240);
+        delay(250);
+        noTone(BUZZER_PIN);
+      }
+    } else if (distCm > DEPARTURE_CLEAR_CM) {
+      consecutiveClearCount++;
+      consecutiveCloseCount = 0;
+      bool cooldownOk = (lastArrivalMs == 0) || (now - lastArrivalMs >= ARRIVAL_COOLDOWN_MS);
+      if (!bayArmedForNextBus && consecutiveClearCount >= 2 && cooldownOk) {
+        bayArmedForNextBus = true;
+      }
+    } else {
+      consecutiveCloseCount = 0;
+      consecutiveClearCount = 0;
+    }
+  }
+
+  // 6. Poll MH-RD Rain Sensor every 1,000 ms
+  if (now - lastRainMs >= RAIN_INTERVAL_MS) {
+    lastRainMs    = now;
+    latestRainAdc = analogRead(RAIN_AO_PIN);
+    bool newRain  = (latestRainAdc < RAIN_DETECTED_THRESHOLD);
+    if (newRain != isRaining) {
+      isRaining = newRain;
+      queueTelemetryPush(isRaining ? "RAIN_START" : "RAIN_CLEAR");
+    }
+  }
+
+  // 7. Poll DHT11 every 5,000 ms
+  if (lastDhtMs == 0 || (now - lastDhtMs >= DHT_INTERVAL_MS)) {
+    lastDhtMs = now;
+    float t = 0, h = 0;
+    if (readDht11Direct(DHT_PIN, t, h) == 0) {
+      latestTempC = t;
+      latestHumid = h;
+      portENTER_CRITICAL(&stateMux);
+      sharedTempC    = latestTempC;
+      sharedHumidPct = latestHumid;
+      portEXIT_CRITICAL(&stateMux);
+    }
+  }
+}

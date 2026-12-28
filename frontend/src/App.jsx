@@ -1,0 +1,553 @@
+import React, { useEffect, useState, useCallback } from 'react';
+import {
+  Bus,
+  CloudRain,
+  Sun,
+  Users,
+  AlertTriangle,
+  Clock,
+  Thermometer,
+  Droplets,
+  Activity,
+  Wifi,
+  TrendingUp,
+} from 'lucide-react';
+import {
+  Chart as ChartJS,
+  CategoryScale,
+  LinearScale,
+  BarElement,
+  PointElement,
+  LineElement,
+  Title,
+  Tooltip,
+  Legend,
+  Filler,
+} from 'chart.js';
+import { Bar, Line } from 'react-chartjs-2';
+import { supabase, hasSupabaseConfig } from './supabaseClient';
+
+ChartJS.register(
+  CategoryScale,
+  LinearScale,
+  BarElement,
+  PointElement,
+  LineElement,
+  Title,
+  Tooltip,
+  Legend,
+  Filler
+);
+
+const API_BASE = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000').replace(/\/$/, '');
+
+function formatRelativeTime(isoStr) {
+  if (!isoStr) return 'No arrivals logged yet';
+  const diffSec = Math.max(0, Math.floor((Date.now() - new Date(isoStr).getTime()) / 1000));
+  if (diffSec < 10) return 'Just now';
+  if (diffSec < 60) return `${diffSec} secs ago`;
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins} min${mins === 1 ? '' : 's'} ago`;
+  const hrs = Math.floor(mins / 60);
+  return `${hrs} hr${hrs === 1 ? '' : 's'} ago`;
+}
+
+function formatClockTime(isoStr) {
+  if (!isoStr) return '--:--:--';
+  return new Date(isoStr).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+export default function App() {
+  const [liveData, setLiveData] = useState(null);
+  const [analytics, setAnalytics] = useState(null);
+  const [connected, setConnected] = useState(false);
+  const [lastSyncTime, setLastSyncTime] = useState(null);
+
+  const fetchLive = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/live`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      setLiveData(data);
+      setConnected(true);
+      setLastSyncTime(new Date());
+    } catch (err) {
+      setConnected(false);
+    }
+  }, []);
+
+  const fetchAnalytics = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/analytics/hourly`);
+      if (!res.ok) return;
+      const data = await res.json();
+      setAnalytics(data);
+    } catch (err) {
+      // ignore transient network glitches
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchLive();
+    fetchAnalytics();
+
+    // Sub-1.5s live polling fallback so split-screen demo never lags or goes stale
+    const liveInterval = setInterval(fetchLive, 1400);
+    const analyticsInterval = setInterval(fetchAnalytics, 15000);
+
+    // Supabase Realtime WebSocket push subscription when configured
+    let channel = null;
+    if (hasSupabaseConfig && supabase) {
+      channel = supabase
+        .channel('campusflow-realtime')
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'telemetry_logs' }, () => fetchLive())
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'bus_arrivals' }, () => fetchLive())
+        .on('postgres_changes', { event: '*', schema: 'public', table: 'alerts' }, () => fetchLive())
+        .subscribe();
+    }
+
+    return () => {
+      clearInterval(liveInterval);
+      clearInterval(analyticsInterval);
+      if (channel && supabase) supabase.removeChannel(channel);
+    };
+  }, [fetchLive, fetchAnalytics]);
+
+  const telemetry = liveData?.latest_telemetry || {
+    stop_id: 'USM_DK_STOP_1',
+    passenger_count: 0,
+    crowd_level: 'LOW',
+    temperature_c: 26.0,
+    humidity_pct: 65.0,
+    rain_adc: 4095,
+    is_raining: false,
+  };
+
+  const prediction = liveData?.prediction || {
+    max_capacity: 10,
+    current_count: 0,
+    base_arrival_rate_per_min: 0.6,
+    weather_multiplier: 1.0,
+    weather_label: '1.00x Normal Dry',
+    effective_arrival_rate_per_min: 0.6,
+    estimated_minutes_to_capacity: 16.7,
+    capacity_status: 'Stable',
+  };
+
+  const pax = telemetry.passenger_count ?? 0;
+  const maxCap = prediction.max_capacity || 10;
+  const pctFull = Math.min(100, Math.round((pax / maxCap) * 100));
+  const crowdLevel = (liveData?.crowd_level || telemetry.crowd_level || 'LOW').toUpperCase();
+  const isRaining = Boolean(telemetry.is_raining);
+  const shuttleAtBay = Boolean(liveData?.shuttle_at_bay);
+  const activeAlerts = liveData?.active_alerts || [];
+
+  const crowdBadgeStyle =
+    crowdLevel === 'HIGH'
+      ? 'bg-red-500/20 text-red-300 border-red-500/50'
+      : crowdLevel === 'MEDIUM'
+      ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
+      : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/50';
+
+  const progressBarColor =
+    crowdLevel === 'HIGH' ? 'bg-red-500' : crowdLevel === 'MEDIUM' ? 'bg-amber-400' : 'bg-emerald-400';
+
+  // --- Chart 1: 24-Hour USM Demand & Top 3 Peak Hours ---
+  const hourlyProfile = analytics?.hourly_profile || [];
+  const chart1Data = {
+    labels: hourlyProfile.map((h) => h.label),
+    datasets: [
+      {
+        label: 'Avg Waiting Passengers',
+        data: hourlyProfile.map((h) => h.avg_passengers),
+        backgroundColor: hourlyProfile.map((h) =>
+          h.is_peak_hour ? 'rgba(245, 158, 11, 0.88)' : 'rgba(56, 189, 248, 0.45)'
+        ),
+        borderColor: hourlyProfile.map((h) => (h.is_peak_hour ? '#fbbf24' : '#38bdf8')),
+        borderWidth: 1.5,
+        borderRadius: 5,
+      },
+    ],
+  };
+
+  // --- Chart 2: Live Session Crowd Trend + Medium(4) & High(7) Thresholds ---
+  const liveStream = liveData?.recent_telemetry_stream || [];
+  const streamLabels = liveStream.length
+    ? liveStream.map((r) => formatClockTime(r.created_at))
+    : [formatClockTime(new Date().toISOString())];
+  const streamCounts = liveStream.length ? liveStream.map((r) => r.passenger_count) : [pax];
+
+  const chart2Data = {
+    labels: streamLabels,
+    datasets: [
+      {
+        label: 'Live Waiting Passengers',
+        data: streamCounts,
+        borderColor: '#38bdf8',
+        backgroundColor: 'rgba(56, 189, 248, 0.16)',
+        borderWidth: 2.5,
+        pointRadius: 3.5,
+        tension: 0.25,
+        fill: true,
+      },
+      {
+        label: 'Medium Threshold (4)',
+        data: streamLabels.map(() => 4),
+        borderColor: 'rgba(251, 191, 36, 0.7)',
+        borderDash: [6, 5],
+        borderWidth: 1.5,
+        pointRadius: 0,
+        fill: false,
+      },
+      {
+        label: 'High Threshold (7)',
+        data: streamLabels.map(() => 7),
+        borderColor: 'rgba(239, 68, 68, 0.75)',
+        borderDash: [6, 5],
+        borderWidth: 1.5,
+        pointRadius: 0,
+        fill: false,
+      },
+    ],
+  };
+
+  // --- Chart 3: Weather Impact Comparison (Dry vs Rainy Grouped Bar) ---
+  const weatherComp = analytics?.weather_impact_comparison || [];
+  const chart3Data = {
+    labels: weatherComp.map((w) => w.window),
+    datasets: [
+      {
+        label: 'Dry Conditions (Avg Pax)',
+        data: weatherComp.map((w) => w.dry_avg),
+        backgroundColor: 'rgba(52, 211, 153, 0.75)',
+        borderRadius: 5,
+      },
+      {
+        label: 'Rainy Surge (Avg Pax)',
+        data: weatherComp.map((w) => w.rainy_avg),
+        backgroundColor: 'rgba(59, 130, 246, 0.85)',
+        borderRadius: 5,
+      },
+    ],
+  };
+
+  const commonChartOpts = {
+    responsive: true,
+    maintainAspectRatio: false,
+    plugins: {
+      legend: { labels: { color: '#cbd5e1', font: { size: 11 } } },
+    },
+    scales: {
+      x: { ticks: { color: '#94a3b8', font: { size: 11 } }, grid: { color: 'rgba(148,163,184,0.08)' } },
+      y: {
+        min: 0,
+        suggestedMax: 10,
+        ticks: { color: '#94a3b8', stepSize: 2 },
+        grid: { color: 'rgba(148,163,184,0.12)' },
+      },
+    },
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-950 text-slate-100 p-3 sm:p-5 space-y-4">
+      {/* Header Bar */}
+      <header className="flex flex-wrap items-center justify-between gap-3 bg-slate-900/90 border border-slate-800 rounded-xl px-4 py-3">
+        <div className="flex items-center gap-3">
+          <div className="p-2 rounded-lg bg-sky-500/20 border border-sky-400/30 text-sky-300">
+            <Bus className="w-6 h-6" />
+          </div>
+          <div>
+            <div className="flex items-center gap-2">
+              <h1 className="text-lg sm:text-xl font-bold tracking-tight">CampusFlow Command Center</h1>
+              <span className="text-xs px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-400/30 font-medium">
+                SDG 11.2
+              </span>
+            </div>
+            <p className="text-xs text-slate-400">
+              Stop: <span className="font-mono text-slate-200">{telemetry.stop_id || 'USM_DK_STOP_1'}</span> • Universiti Sains Malaysia Shuttle Network
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 text-xs">
+          <span
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border font-medium ${
+              connected
+                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                : 'bg-rose-500/15 text-rose-300 border-rose-500/40'
+            }`}
+          >
+            <Wifi className="w-3.5 h-3.5" />
+            {connected ? (hasSupabaseConfig ? 'Supabase Realtime + Live API' : 'Live FastAPI Stream') : 'Reconnecting...'}
+          </span>
+          {lastSyncTime && (
+            <span className="text-slate-400 font-mono hidden sm:inline">
+              {lastSyncTime.toLocaleTimeString()}
+            </span>
+          )}
+        </div>
+      </header>
+
+      {/* Slide-In Predictive Crowding & Weather-Surge Alert Banner */}
+      {activeAlerts.length > 0 && (
+        <div className="bg-gradient-to-r from-red-950/90 via-amber-950/85 to-red-950/90 border-2 border-amber-400/70 rounded-xl px-4 py-3 flex items-start sm:items-center gap-3 shadow-lg animate-pulse">
+          <AlertTriangle className="w-6 h-6 text-amber-300 shrink-0 mt-0.5 sm:mt-0" />
+          <div className="flex-1 min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-bold uppercase tracking-wider px-2 py-0.5 rounded bg-amber-400 text-slate-950">
+                {activeAlerts[0].severity || 'WARNING'} ALERT
+              </span>
+              <span className="text-xs font-mono text-amber-200">{activeAlerts[0].alert_type}</span>
+            </div>
+            <p className="text-sm font-semibold text-white mt-0.5">{activeAlerts[0].message}</p>
+          </div>
+        </div>
+      )}
+
+      {/* Top Fold KPI Grid — Optimized for 50/50 Split-Screen Video Demo */}
+      <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
+        {/* Card 1: Live Passenger Count + LED-Mirrored Crowding Badge */}
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 flex flex-col justify-between">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+              <Users className="w-4 h-4 text-sky-400" /> Live Shelter Queue
+            </span>
+            <span className={`text-xs font-bold px-2.5 py-0.5 rounded-full border ${crowdBadgeStyle}`}>
+              {crowdLevel} CROWD
+            </span>
+          </div>
+          <div className="my-3 flex items-baseline gap-2">
+            <span className="text-5xl font-extrabold tabular-nums tracking-tight text-white">{pax}</span>
+            <span className="text-lg font-semibold text-slate-400">/ {maxCap} Waiting</span>
+          </div>
+          <div className="space-y-1">
+            <div className="w-full h-3 bg-slate-800 rounded-full overflow-hidden">
+              <div
+                className={`h-full transition-all duration-300 ${progressBarColor}`}
+                style={{ width: `${pctFull}%` }}
+              />
+            </div>
+            <p className="text-xs text-slate-400 flex justify-between">
+              <span>LED Mirror: {crowdLevel === 'HIGH' ? 'Red' : crowdLevel === 'MEDIUM' ? 'Yellow' : 'Green'}</span>
+              <span className="font-mono">{pctFull}% Capacity</span>
+            </p>
+          </div>
+        </div>
+
+        {/* Card 2: Predictive Time-to-Capacity (T_cap) & Weather Multiplier */}
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 flex flex-col justify-between">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+              <Clock className="w-4 h-4 text-amber-400" /> Time Until Capacity
+            </span>
+            <span
+              className={`text-xs font-bold px-2 py-0.5 rounded border ${
+                prediction.weather_multiplier > 1.0
+                  ? 'bg-blue-500/20 text-blue-300 border-blue-400/50'
+                  : 'bg-slate-800 text-slate-300 border-slate-700'
+              }`}
+            >
+              {prediction.weather_multiplier?.toFixed(2)}x Surge
+            </span>
+          </div>
+          <div className="my-3">
+            {pax >= maxCap ? (
+              <span className="text-3xl font-extrabold text-red-400">AT CAPACITY</span>
+            ) : prediction.estimated_minutes_to_capacity != null ? (
+              <div className="flex items-baseline gap-1.5">
+                <span className="text-4xl font-extrabold tabular-nums text-amber-300">
+                  ~{Number(prediction.estimated_minutes_to_capacity).toFixed(1)}
+                </span>
+                <span className="text-base font-semibold text-slate-300">mins</span>
+              </div>
+            ) : (
+              <span className="text-2xl font-bold text-emerald-300">Stable / Low Flow</span>
+            )}
+          </div>
+          <div className="text-xs text-slate-400 space-y-0.5">
+            <div className="flex justify-between">
+              <span>Effective Arrival Rate:</span>
+              <span className="font-mono text-slate-200">{prediction.effective_arrival_rate_per_min} pax/min</span>
+            </div>
+            <div className="flex justify-between">
+              <span>Active Profile:</span>
+              <span className="text-sky-300 font-medium">{prediction.weather_label}</span>
+            </div>
+          </div>
+        </div>
+
+        {/* Card 3: Shuttle Bus Bay Status */}
+        <div
+          className={`rounded-xl p-4 border flex flex-col justify-between transition-all ${
+            shuttleAtBay
+              ? 'bg-emerald-950/70 border-2 border-emerald-400 shadow-lg shadow-emerald-500/10'
+              : 'bg-slate-900 border-slate-800'
+          }`}
+        >
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+              <Bus className="w-4 h-4 text-emerald-400" /> Shuttle Bay Ultrasonic
+            </span>
+            <span className="text-xs font-mono text-slate-400">HC-SR04</span>
+          </div>
+
+          <div className="my-3">
+            {shuttleAtBay ? (
+              <div className="px-3 py-2 rounded-lg bg-emerald-500 text-slate-950 font-extrabold text-center tracking-wide animate-pulse">
+                SHUTTLE ARRIVED AT BAY
+              </div>
+            ) : (
+              <div className="px-3 py-2 rounded-lg bg-slate-800/80 border border-slate-700 text-slate-300 font-semibold text-center">
+                No Shuttle at Bay
+              </div>
+            )}
+          </div>
+
+          <p className="text-xs text-slate-400 flex justify-between">
+            <span>Last Shuttle:</span>
+            <span className="font-medium text-slate-200">{formatRelativeTime(liveData?.last_bus_arrived_at)}</span>
+          </p>
+        </div>
+
+        {/* Card 4: Live Shelter Weather (DHT11 + MH-RD Rain Pad) */}
+        <div
+          className={`rounded-xl p-4 border flex flex-col justify-between transition-all ${
+            isRaining ? 'bg-blue-950/60 border-2 border-blue-400' : 'bg-slate-900 border-slate-800'
+          }`}
+        >
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+              {isRaining ? (
+                <CloudRain className="w-4 h-4 text-blue-300" />
+              ) : (
+                <Sun className="w-4 h-4 text-amber-300" />
+              )}
+              Shelter Weather
+            </span>
+            <span
+              className={`text-xs font-bold px-2.5 py-0.5 rounded-full border ${
+                isRaining
+                  ? 'bg-blue-500 text-white border-blue-300 animate-pulse'
+                  : 'bg-slate-800 text-emerald-300 border-slate-700'
+              }`}
+            >
+              {isRaining ? 'RAIN DETECTED — SURGE ACTIVE' : 'DRY'}
+            </span>
+          </div>
+
+          <div className="my-3 grid grid-cols-2 gap-2">
+            <div className="bg-slate-950/60 rounded-lg p-2 border border-slate-800">
+              <div className="text-xs text-slate-400 flex items-center gap-1">
+                <Thermometer className="w-3.5 h-3.5 text-orange-400" /> Temp
+              </div>
+              <div className="text-2xl font-bold tabular-nums mt-0.5">
+                {Number(telemetry.temperature_c ?? 26).toFixed(1)}°C
+              </div>
+            </div>
+            <div className="bg-slate-950/60 rounded-lg p-2 border border-slate-800">
+              <div className="text-xs text-slate-400 flex items-center gap-1">
+                <Droplets className="w-3.5 h-3.5 text-sky-400" /> Humidity
+              </div>
+              <div className="text-2xl font-bold tabular-nums mt-0.5">
+                {Number(telemetry.humidity_pct ?? 65).toFixed(0)}%
+              </div>
+            </div>
+          </div>
+
+          <p className="text-xs text-slate-400 flex justify-between font-mono">
+            <span>MH-RD ADC: {telemetry.rain_adc ?? 4095}</span>
+            <span>{isRaining ? '1.4x Rain Multiplier' : '1.0x Baseline'}</span>
+          </p>
+        </div>
+      </section>
+
+      {/* Live Trend + Weather Comparison Row */}
+      <section className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        {/* Chart 2: Live Session Crowd Trend */}
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <h2 className="text-sm font-bold flex items-center gap-2">
+              <Activity className="w-4 h-4 text-sky-400" /> Live Session Crowd Trend (Real-Time Stream)
+            </h2>
+            <span className="text-xs text-slate-400 font-mono">Last {streamCounts.length} sensor updates</span>
+          </div>
+          <div className="h-56">
+            <Line data={chart2Data} options={commonChartOpts} />
+          </div>
+        </div>
+
+        {/* Chart 3: Weather Impact Comparison */}
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <h2 className="text-sm font-bold flex items-center gap-2">
+              <CloudRain className="w-4 h-4 text-blue-400" /> Weather Impact Comparison (Dry vs. Rainy)
+            </h2>
+            <span className="text-xs px-2 py-0.5 rounded bg-blue-500/15 text-blue-300 border border-blue-500/30">
+              Validates Weather-Surge Model
+            </span>
+          </div>
+          <div className="h-56">
+            <Bar data={chart3Data} options={commonChartOpts} />
+          </div>
+        </div>
+      </section>
+
+      {/* Chart 1 (24-Hour USM Peak Demand) + Recent Shuttle Arrivals & Event Log */}
+      <section className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+        <div className="lg:col-span-2 bg-slate-900 border border-slate-800 rounded-xl p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <h2 className="text-sm font-bold flex items-center gap-2">
+              <TrendingUp className="w-4 h-4 text-amber-400" /> 24-Hour Passenger Demand &amp; Peak-Hour Identification
+            </h2>
+            <span className="text-xs px-2.5 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30 font-medium">
+              Baseline: 14-Day Simulated Campus Profile + Live Sensor Stream
+            </span>
+          </div>
+          <div className="h-60">
+            <Bar data={chart1Data} options={commonChartOpts} />
+          </div>
+        </div>
+
+        {/* Recent Bus Arrivals & Alert Event Log Table */}
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 flex flex-col">
+          <h2 className="text-sm font-bold mb-3">Recent Shuttle Arrivals &amp; Alerts</h2>
+          <div className="overflow-y-auto max-h-60 space-y-2 pr-1 text-xs">
+            {(liveData?.recent_bus_arrivals || []).map((b) => (
+              <div
+                key={`bus-${b.id}`}
+                className="flex items-center justify-between p-2.5 rounded-lg bg-emerald-950/40 border border-emerald-500/30"
+              >
+                <div>
+                  <div className="font-semibold text-emerald-300">Shuttle Arrived at Bay</div>
+                  <div className="text-slate-400">
+                    Waiting queue: {b.waiting_before_boarding} pax • {b.distance_cm} cm
+                  </div>
+                </div>
+                <span className="font-mono text-slate-300">{formatClockTime(b.arrived_at)}</span>
+              </div>
+            ))}
+
+            {(liveData?.recent_alerts || []).map((a) => (
+              <div
+                key={`al-${a.id}`}
+                className="p-2.5 rounded-lg bg-amber-950/40 border border-amber-500/30 space-y-1"
+              >
+                <div className="flex justify-between">
+                  <span className="font-semibold text-amber-300">{a.alert_type}</span>
+                  <span className="font-mono text-slate-400">{formatClockTime(a.created_at)}</span>
+                </div>
+                <p className="text-slate-300 leading-snug">{a.message}</p>
+              </div>
+            ))}
+
+            {!(liveData?.recent_bus_arrivals?.length || liveData?.recent_alerts?.length) && (
+              <p className="text-slate-500 py-8 text-center">
+                Live shuttle arrivals and weather-surge alerts will appear here automatically.
+              </p>
+            )}
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+}
