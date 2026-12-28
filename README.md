@@ -3,7 +3,8 @@
 **Course:** CPC357 — IoT Architecture & Smart Applications (School of Computer Sciences, Universiti Sains Malaysia)  
 **UN SDG Alignment:** **SDG 11 — Sustainable Cities and Communities (Target 11.2: Safe, Affordable, Accessible, and Sustainable Public Transport)**  
 **YouTube Demonstration Video:** *[Insert Unlisted/Public YouTube Demo URL Here Before Final PDF Export]*  
-**Live Web Dashboard:** *[Insert Deployed Vercel URL Here]*
+**Live Web Dashboard (Vercel Cloud):** https://campusflow-usm-iot.vercel.app/  
+**Live Analytics API & Swagger Docs (Render Cloud):** https://campusflow-api-k8hk.onrender.com/docs
 
 ---
 
