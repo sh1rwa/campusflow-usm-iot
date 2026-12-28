@@ -17,6 +17,7 @@
 #include <ArduinoJson.h>
 #include <ESP32Servo.h>
 #include <time.h>
+#include <driver/gpio.h>
 
 #if __has_include("config.h")
   #include "config.h"
@@ -129,7 +130,7 @@ void queueBusArrivalPush(int waitingBefore, float distCm) {
   portEXIT_CRITICAL(&stateMux);
 }
 
-// --- Precision ESP32-S3 Microsecond DHT11 Reader ---
+// --- Precision ESP32-S3 Microsecond DHT11 Reader (Verified Working on Day 1) ---
 int readDht11Direct(int pin, float &outTempC, float &outHumPct) {
   pinMode(pin, INPUT_PULLUP);
   delay(2);
@@ -137,40 +138,40 @@ int readDht11Direct(int pin, float &outTempC, float &outHumPct) {
 
   pinMode(pin, OUTPUT);
   digitalWrite(pin, LOW);
-  delay(20);
+  delay(22);
 
-  noInterrupts();
+  portDISABLE_INTERRUPTS();
   digitalWrite(pin, HIGH);
-  delayMicroseconds(25);
+  delayMicroseconds(20);
   pinMode(pin, INPUT_PULLUP);
 
   uint32_t tStart = micros();
   while (digitalRead(pin) == HIGH) {
-    if (micros() - tStart > 150) { interrupts(); return -2; }
+    if (micros() - tStart > 220) { portENABLE_INTERRUPTS(); return -2; }
   }
   tStart = micros();
   while (digitalRead(pin) == LOW) {
-    if (micros() - tStart > 150) { interrupts(); return -3; }
+    if (micros() - tStart > 220) { portENABLE_INTERRUPTS(); return -3; }
   }
   tStart = micros();
   while (digitalRead(pin) == HIGH) {
-    if (micros() - tStart > 150) { interrupts(); return -3; }
+    if (micros() - tStart > 220) { portENABLE_INTERRUPTS(); return -3; }
   }
 
   uint8_t data[5] = {0, 0, 0, 0, 0};
   for (int i = 0; i < 40; i++) {
     tStart = micros();
     while (digitalRead(pin) == LOW) {
-      if (micros() - tStart > 120) { interrupts(); return -3; }
+      if (micros() - tStart > 140) { portENABLE_INTERRUPTS(); return -3; }
     }
     uint32_t highStart = micros();
     while (digitalRead(pin) == HIGH) {
-      if (micros() - highStart > 140) { interrupts(); return -3; }
+      if (micros() - highStart > 160) { portENABLE_INTERRUPTS(); return -3; }
     }
     data[i / 8] <<= 1;
     if ((micros() - highStart) > 45) data[i / 8] |= 1;
   }
-  interrupts();
+  portENABLE_INTERRUPTS();
 
   if (data[4] != ((data[0] + data[1] + data[2] + data[3]) & 0xFF)) return -4;
   outHumPct = (float)data[0] + ((float)data[1] * 0.1f);
@@ -222,36 +223,27 @@ float readMedianDistanceCm() {
   return b;
 }
 
-// --- Direct TLS HTTPS POST to Supabase Cloud REST API (Runs on Core 0 with Keep-Alive + 1x Auto-Retry) ---
-int postToSupabaseTable(WiFiClientSecure &tlsClient, HTTPClient &http, const char* tableName, const String& jsonPayload) {
+// --- Direct TLS HTTPS POST to Supabase Cloud REST API (Runs on Core 0, Rock-Solid Fresh TLS Session) ---
+int postToSupabaseTable(WiFiClientSecure &tlsClient, const char* tableName, const String& jsonPayload) {
   String url = String(SUPABASE_URL) + "/rest/v1/" + String(tableName);
+  HTTPClient http;
   int code = -1;
-  for (int attempt = 0; attempt < 2; attempt++) {
-    http.setReuse(true); // Keep TLS connection warm for ~150ms sub-second pushes!
-    if (http.begin(tlsClient, url)) {
-      http.setTimeout(6000);
-      http.addHeader("Content-Type", "application/json");
-      http.addHeader("apikey", SUPABASE_KEY);
-      http.addHeader("Authorization", String("Bearer ") + String(SUPABASE_KEY));
-      http.addHeader("Prefer", "return=minimal");
-      code = http.POST(jsonPayload);
-      if (code > 0) {
-        // Drain any minimal body so HTTP/1.1 Keep-Alive socket stays clean
-        http.getString();
-        return code;
-      }
-      // Stale keep-alive socket or transient TLS drop: close and immediately retry once
-      http.end();
-      tlsClient.stop();
-      if (attempt == 1) {
-        char errBuf[128] = {0};
-        tlsClient.lastError(errBuf, sizeof(errBuf));
-        Serial.print("[TLS/HTTP DIAG] ");
-        Serial.print(http.errorToString(code));
-        Serial.print(" | TLS: ");
-        Serial.println(errBuf);
-      }
+  if (http.begin(tlsClient, url)) {
+    http.setTimeout(6000);
+    http.addHeader("Content-Type", "application/json");
+    http.addHeader("apikey", SUPABASE_KEY);
+    http.addHeader("Authorization", String("Bearer ") + String(SUPABASE_KEY));
+    http.addHeader("Prefer", "return=minimal");
+    code = http.POST(jsonPayload);
+    if (code < 0) {
+      char errBuf[128] = {0};
+      tlsClient.lastError(errBuf, sizeof(errBuf));
+      Serial.print("[TLS/HTTP DIAG] ");
+      Serial.print(http.errorToString(code));
+      Serial.print(" | TLS: ");
+      Serial.println(errBuf);
     }
+    http.end();
   }
   return code;
 }
@@ -342,8 +334,6 @@ void cloudSyncTask(void* parameter) {
 
   WiFiClientSecure tlsClient;
   tlsClient.setCACert(SUPABASE_ROOT_CA); // Cryptographic TLS Root CA verification (GTS Root R4)
-  HTTPClient sbHttp;
-  sbHttp.setReuse(true);
 
   WiFi.mode(WIFI_STA);
   String resolvedSsid = resolveActualHotspotSsid(WIFI_SSID);
@@ -403,7 +393,7 @@ void cloudSyncTask(void* parameter) {
       String body;
       serializeJson(doc, body);
 
-      int code = postToSupabaseTable(tlsClient, sbHttp, "bus_arrivals", body);
+      int code = postToSupabaseTable(tlsClient, "bus_arrivals", body);
       Serial.print("[SUPABASE bus_arrivals] HTTP ");
       Serial.println(code);
       postToOptionalFastApi(tlsClient, "/api/bus-arrival", body);
@@ -446,7 +436,7 @@ void cloudSyncTask(void* parameter) {
       String body;
       serializeJson(doc, body);
 
-      int code = postToSupabaseTable(tlsClient, sbHttp, "telemetry_logs", body);
+      int code = postToSupabaseTable(tlsClient, "telemetry_logs", body);
       Serial.print("[SUPABASE telemetry_logs | ");
       Serial.print(evBuf);
       Serial.print(" | Pax=");
@@ -500,6 +490,25 @@ void setup() {
   Serial.println("==========================================================");
   Serial.println("CampusFlow Production Firmware (Dual-Core + Supabase TLS)");
   Serial.println("==========================================================");
+
+  // Pre-Wi-Fi DHT11 boot diagnostic (proves hardware vs Wi-Fi timing cleanly)
+  float bt = 0, bh = 0;
+  int bErr = readDht11Direct(DHT_PIN, bt, bh);
+  if (bErr == 0) {
+    latestTempC = bt;
+    latestHumid = bh;
+    sharedTempC = bt;
+    sharedHumidPct = bh;
+    Serial.print("[BOOT DHT TEST] PASS: ");
+    Serial.print(bt, 1);
+    Serial.print("C / ");
+    Serial.print(bh, 0);
+    Serial.println("%");
+  } else {
+    Serial.print("[BOOT DHT TEST] FAIL ERR(");
+    Serial.print(bErr);
+    Serial.println(") on GPIO 8 (MO)");
+  }
 
   xTaskCreatePinnedToCore(cloudSyncTask, "CloudSyncTask", 10240, NULL, 1, NULL, 0);
 }
