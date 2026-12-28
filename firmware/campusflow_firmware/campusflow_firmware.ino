@@ -51,6 +51,7 @@ const unsigned long ARRIVAL_COOLDOWN_MS = 3000;
 const unsigned long SIGN_HOLD_MS        = 5000;
 const unsigned long HEARTBEAT_PUSH_MS   = 15000;
 
+const float ARRIVAL_MIN_VALID_CM        = 1.8f;  // Ignore <1.8cm HC-SR04 electrical crosstalk spikes
 const float ARRIVAL_THRESHOLD_CM        = 8.0f;
 const float DEPARTURE_CLEAR_CM          = 15.0f;
 const int   RAIN_DETECTED_THRESHOLD     = 2600;
@@ -91,6 +92,9 @@ unsigned long lastUsCheckMs  = 0;
 unsigned long lastRainMs     = 0;
 unsigned long lastDhtMs      = 0;
 unsigned long lastArrivalMs  = 0;
+unsigned long lastHealthMs   = 0;
+float         latestDistCm   = 999.0f;
+int           lastDhtErr     = 0;
 
 int  consecutiveCloseCount = 0;
 int  consecutiveClearCount = 0;
@@ -458,6 +462,7 @@ void cloudSyncTask(void* parameter) {
 
 void setup() {
   Serial.begin(115200);
+  Serial.setTxTimeoutMs(0); // Never block ESP32-S3 USB-CDC when no Serial Monitor is open
   delay(1000);
 
   ESP32PWM::allocateTimer(2);
@@ -542,12 +547,13 @@ void loop() {
     moveServoSmooth(90, 0);
   }
 
-  // 5. Poll HC-SR04 Ultrasonic Bus Bay every 250 ms
+  // 5. Poll HC-SR04 Ultrasonic Bus Bay every 200 ms
   if (now - lastUsCheckMs >= US_INTERVAL_MS) {
     lastUsCheckMs = now;
     float distCm  = readMedianDistanceCm();
+    latestDistCm  = distCm;
 
-    if (distCm < ARRIVAL_THRESHOLD_CM) {
+    if (distCm >= ARRIVAL_MIN_VALID_CM && distCm < ARRIVAL_THRESHOLD_CM) {
       consecutiveCloseCount++;
       consecutiveClearCount = 0;
       bool cooldownOk = (lastArrivalMs == 0) || (now - lastArrivalMs >= ARRIVAL_COOLDOWN_MS);
@@ -598,7 +604,8 @@ void loop() {
   if (lastDhtMs == 0 || (now - lastDhtMs >= DHT_INTERVAL_MS)) {
     lastDhtMs = now;
     float t = 0, h = 0;
-    if (readDht11Direct(DHT_PIN, t, h) == 0) {
+    lastDhtErr = readDht11Direct(DHT_PIN, t, h);
+    if (lastDhtErr == 0) {
       bool changed = (fabs(t - latestTempC) >= 0.3f) || (fabs(h - latestHumid) >= 2.0f);
       latestTempC = t;
       latestHumid = h;
@@ -610,6 +617,34 @@ void loop() {
         sharedHumidPct = latestHumid;
         portEXIT_CRITICAL(&stateMux);
       }
+    }
+  }
+
+  // 8. Non-blocking 5-second local hardware health summary on USB Serial
+  if (now - lastHealthMs >= 5000) {
+    lastHealthMs = now;
+    Serial.print("[HEALTH] Pax=");
+    Serial.print(passengerCount);
+    Serial.print(" LED=");
+    Serial.print(passengerCount <= 3 ? "GREEN" : (passengerCount <= 6 ? "YELLOW" : "RED"));
+    Serial.print(" | IR_In=");
+    Serial.print(digitalRead(IR_ENTRANCE_PIN));
+    Serial.print(" IR_Out=");
+    Serial.print(digitalRead(IR_EXIT_PIN));
+    Serial.print(" | Dist=");
+    Serial.print(latestDistCm, 1);
+    Serial.print("cm | RainADC=");
+    Serial.print(latestRainAdc);
+    Serial.print(" | DHT=");
+    if (lastDhtErr == 0) {
+      Serial.print(latestTempC, 1);
+      Serial.print("C/");
+      Serial.print(latestHumid, 0);
+      Serial.println("%");
+    } else {
+      Serial.print("ERR(");
+      Serial.print(lastDhtErr);
+      Serial.println(")");
     }
   }
 }
