@@ -447,17 +447,15 @@ async def get_live_snapshot() -> Dict[str, Any]:
                 active_alerts = []
             elif prediction["should_trigger_alert"]:
                 desired_type = "RAIN_SURGE_PREDICTION" if latest_rain else "CAPACITY_THRESHOLD"
+                t_val = prediction["estimated_minutes_to_capacity"]
+                t_str = f"{t_val:.1f}" if t_val is not None else "0.0"
+                sev = "CRITICAL" if (latest_pax >= 7 or (t_val is not None and t_val <= 2.5)) else "WARNING"
+                fresh_msg = (
+                    f"Rain surge active — stop expected to reach capacity in ~{t_str} mins ({latest_pax} of {prediction['max_capacity']} waiting). Consider an extra shuttle or Stop B."
+                    if latest_rain
+                    else f"High demand at stop ({latest_pax} of {prediction['max_capacity']} waiting, full in ~{t_str} mins). Extra shuttle recommended."
+                )
                 if not active_alerts or active_alerts[0].get("alert_type") != desired_type:
-                    t_val = prediction["estimated_minutes_to_capacity"]
-                    t_str = f"{t_val:.1f}" if t_val is not None else "0.0"
-                    sev = "CRITICAL" if (latest_pax >= 7 or (t_val is not None and t_val <= 2.5)) else "WARNING"
-                    msg = (
-                        f"Predicted overcrowding in {t_str} mins due to rain surge "
-                        f"({prediction['weather_multiplier']:.2f}x) — recommend dispatching extra shuttle or using Stop B."
-                        if latest_rain
-                        else f"High shelter demand ({latest_pax}/{prediction['max_capacity']} waiting, "
-                             f"full capacity in ~{t_str} mins) — recommend extra shuttle dispatch."
-                    )
                     if active_alerts:
                         await client.patch(
                             f"{sb_url}/rest/v1/alerts",
@@ -468,12 +466,15 @@ async def get_live_snapshot() -> Dict[str, Any]:
                     al_ins = await client.post(
                         f"{sb_url}/rest/v1/alerts",
                         headers=_sb_headers(sb_key),
-                        json={"alert_type": desired_type, "severity": sev, "message": msg, "active": True},
+                        json={"alert_type": desired_type, "severity": sev, "message": fresh_msg, "active": True},
                     )
                     if al_ins.status_code < 300 and al_ins.json():
                         new_al = al_ins.json()[0]
                         active_alerts = [new_al]
                         all_alerts = [new_al] + all_alerts
+                else:
+                    # Keep the live alert message synced with the exact current passenger count (fixes stale "5/10" bug!)
+                    active_alerts[0] = {**active_alerts[0], "severity": sev, "message": fresh_msg}
 
     # Distinguish actual arrivals (distance_cm < 15.0) from explicit departure events (distance_cm >= 15.0)
     latest_bus_event = arrivals[0] if arrivals else None
