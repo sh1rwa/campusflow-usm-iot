@@ -1,0 +1,615 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>CampusFlow USM Diorama — 1:1 Scale A4 Printable Cutout Sheet</title>
+  <style>
+    @page {
+      size: A4 landscape;
+      margin: 7mm;
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-print-color-adjust: exact !important;
+      print-color-adjust: exact !important;
+    }
+
+    body {
+      margin: 0;
+      padding: 0;
+      background: #e2e8f0;
+      font-family: 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Arial, sans-serif;
+      color: #0f172a;
+    }
+
+    .screen-toolbar {
+      max-width: 283mm;
+      margin: 12px auto;
+      padding: 10px 16px;
+      background: #0f172a;
+      color: #f8fafc;
+      border-radius: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 13px;
+    }
+
+    .screen-toolbar button {
+      background: #4f46e5;
+      color: #ffffff;
+      border: none;
+      padding: 8px 16px;
+      border-radius: 7px;
+      font-weight: 700;
+      cursor: pointer;
+      font-size: 13px;
+    }
+
+    .a4-sheet {
+      width: 283mm;
+      height: 196mm;
+      margin: 0 auto 16px auto;
+      background: #ffffff;
+      padding: 3mm 4mm;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      box-shadow: 0 8px 28px rgba(15, 23, 42, 0.14);
+      overflow: hidden;
+    }
+
+    @media print {
+      body {
+        background: #ffffff;
+      }
+      .screen-toolbar {
+        display: none !important;
+      }
+      .a4-sheet {
+        margin: 0;
+        box-shadow: none;
+        width: 283mm;
+        height: 196mm;
+      }
+    }
+
+    .cut-box {
+      border: 0.45mm dashed #64748b;
+      position: relative;
+    }
+
+    .cut-note {
+      font-size: 7.5pt;
+      color: #475569;
+      font-weight: 600;
+      margin-bottom: 1mm;
+      letter-spacing: 0.01em;
+    }
+
+    /* ROW 1: 4-SIDED STYROFOAM BUS WRAP (2x 1.8cm layers = 90mm L x 36mm W x 38mm H) */
+    .bus-strip {
+      display: flex;
+      height: 38mm;
+      width: 264mm;
+      border: 0.45mm dashed #475569;
+    }
+
+    .bus-panel {
+      height: 100%;
+      position: relative;
+      overflow: hidden;
+      border-right: 0.35mm dotted #1e293b;
+      background: linear-gradient(180deg, #fefce8 0%, #fefce8 46%, #4c1d95 46%, #3b0764 84%, #f59e0b 84%, #f59e0b 100%);
+    }
+
+    .bus-front { width: 36mm; }
+    .bus-side  { width: 90mm; }
+    .bus-rear  { width: 36mm; }
+    .bus-tab   {
+      width: 12mm;
+      background: #f1f5f9 !important;
+      border-right: none;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      writing-mode: vertical-rl;
+      font-size: 6.5pt;
+      font-weight: 700;
+      color: #475569;
+    }
+
+    .windshield {
+      margin: 3.5mm auto 1.5mm auto;
+      width: 24mm;
+      height: 12.5mm;
+      background: linear-gradient(135deg, #1e293b 0%, #334155 60%, #475569 100%);
+      border: 0.5mm solid #0f172a;
+      border-radius: 1.5mm;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: space-between;
+      padding: 1mm;
+    }
+
+    .dest-led {
+      width: 100%;
+      background: #09090b;
+      color: #fde047;
+      font-size: 5.5pt;
+      font-weight: 800;
+      text-align: center;
+      padding: 0.4mm 0;
+      border-radius: 0.6mm;
+      letter-spacing: 0.04em;
+    }
+
+    .headlights {
+      display: flex;
+      justify-content: space-between;
+      padding: 0 3mm;
+      margin-top: 7.5mm;
+    }
+
+    .hl {
+      width: 4.5mm;
+      height: 2.5mm;
+      border-radius: 0.7mm;
+      background: #fef08a;
+      border: 0.3mm solid #0f172a;
+    }
+
+    .tl {
+      background: #ef4444;
+    }
+
+    .plate {
+      width: 12mm;
+      margin: 1mm auto 0 auto;
+      background: #09090b;
+      color: #ffffff;
+      font-size: 5pt;
+      font-weight: 700;
+      text-align: center;
+      border-radius: 0.5mm;
+      padding: 0.3mm 0;
+    }
+
+    .windows-row {
+      display: flex;
+      gap: 2mm;
+      padding: 3.5mm 4mm 0 4mm;
+    }
+
+    .win {
+      flex: 1;
+      height: 11.5mm;
+      background: linear-gradient(150deg, #1e293b 0%, #334155 70%, #64748b 100%);
+      border: 0.45mm solid #0f172a;
+      border-radius: 1.2mm;
+    }
+
+    .door-win {
+      width: 11mm;
+      flex: none;
+      height: 23mm;
+      background: #1e293b;
+      border: 0.5mm solid #0f172a;
+      border-radius: 1mm;
+      position: relative;
+    }
+
+    .door-win::after {
+      content: '';
+      position: absolute;
+      left: 50%;
+      top: 0;
+      bottom: 0;
+      width: 0.4mm;
+      background: #94a3b8;
+    }
+
+    .bus-brand {
+      color: #ffffff;
+      font-weight: 800;
+      font-size: 8.5pt;
+      letter-spacing: 0.05em;
+      padding-left: 4.5mm;
+      margin-top: 2.5mm;
+    }
+
+    .bus-sub {
+      color: #fde047;
+      font-weight: 700;
+      font-size: 5.8pt;
+      padding-left: 4.5mm;
+      letter-spacing: 0.06em;
+    }
+
+    .wheel {
+      position: absolute;
+      bottom: 0.5mm;
+      width: 10mm;
+      height: 10mm;
+      border-radius: 50%;
+      background: #0f172a;
+      border: 0.8mm solid #cbd5e1;
+    }
+
+    .wheel::after {
+      content: '';
+      position: absolute;
+      inset: 2.2mm;
+      border-radius: 50%;
+      background: #94a3b8;
+    }
+
+    /* ROW 2: BUS ROOF + SHELTER HEADER + LED WINDOW FRAME */
+    .row-flex {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 4mm;
+    }
+
+    .bus-roof {
+      width: 90mm;
+      height: 36mm;
+      background: #fefce8;
+      border: 0.45mm dashed #475569;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 6mm;
+    }
+
+    .ac-unit {
+      width: 24mm;
+      height: 16mm;
+      background: #e2e8f0;
+      border: 0.4mm solid #64748b;
+      border-radius: 2mm;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 6pt;
+      font-weight: 700;
+      color: #475569;
+    }
+
+    .shelter-sign {
+      width: 166mm;
+      height: 28mm;
+      background: #1e1b4b;
+      color: #ffffff;
+      border: 0.45mm dashed #64748b;
+      border-bottom: 2.5mm solid #f59e0b;
+      padding: 3mm 6mm;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    /* ROW 3: DOOR SIGNS + SERVO FLAG + FROSTED LED BEZEL */
+    .door-badge {
+      width: 48mm;
+      height: 18mm;
+      padding: 2mm 3mm;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      text-align: center;
+      color: #ffffff;
+      font-weight: 800;
+    }
+
+    .servo-flag {
+      width: 104mm;
+      height: 22mm;
+      display: flex;
+      border: 0.45mm dashed #047857;
+    }
+
+    .servo-half {
+      width: 52mm;
+      height: 100%;
+      background: #059669;
+      color: #ffffff;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      border-right: 0.4mm dotted #ffffff;
+    }
+
+    .led-bezel {
+      width: 68mm;
+      height: 46mm;
+      background: #0f172a;
+      color: #ffffff;
+      padding: 2.5mm 4mm;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .led-cutout-guide {
+      width: 42mm;
+      height: 28mm;
+      background: #ffffff;
+      color: #334155;
+      border: 0.45mm dashed #dc2626;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      font-size: 6.2pt;
+      font-weight: 700;
+      padding: 1mm;
+    }
+
+    /* ROW 4: ROAD SHUTTLE BAY DECAL + STAND-UP MINI RIDERS */
+    .road-bay {
+      width: 140mm;
+      height: 52mm;
+      background: #1e293b;
+      padding: 3.5mm;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .road-bay-inner {
+      width: 100%;
+      height: 100%;
+      border: 1.4mm dashed #facc15;
+      border-radius: 2mm;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      color: #fde047;
+    }
+
+    .riders-group {
+      display: flex;
+      gap: 3.5mm;
+      align-items: flex-end;
+    }
+
+    .rider-card {
+      width: 24mm;
+      height: 52mm;
+      background: #f8fafc;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: space-between;
+      padding-top: 2.5mm;
+    }
+
+    .rider-base-fold {
+      width: 100%;
+      height: 13mm;
+      border-top: 0.45mm dotted #0f172a;
+      background: #e2e8f0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 5.8pt;
+      font-weight: 700;
+      color: #334155;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div class="screen-toolbar">
+    <div>
+      <strong>1:1 True-Scale A4 Printout Sheet</strong> — Set Printer Scale to <strong>100% / Actual Size</strong> (Landscape) so the 3.0 cm styrofoam bus wrap fits to the millimeter!
+    </div>
+    <button onclick="window.print()">Print A4 Sheet</button>
+  </div>
+
+  <div class="a4-sheet">
+    <!-- ROW 1: 3CM STYROFOAM BUS WRAP -->
+    <div>
+      <div class="cut-note">✂ 1. USM SHUTTLE BUS 4-SIDE WRAP — Cut <strong>TWO 9.0 × 3.8 cm slices</strong> of your 1.8 cm styrofoam &amp; tape them flat together (= <strong>3.6 cm wide</strong>). Wrap strip around all 4 sides!</div>
+      <div class="bus-strip">
+        <!-- Front (30 mm = 3.0 cm!) -->
+        <div class="bus-panel bus-front">
+          <div class="windshield">
+            <div class="dest-led">USM · DK 1</div>
+          </div>
+          <div class="headlights">
+            <div class="hl"></div>
+            <div class="hl"></div>
+          </div>
+          <div class="plate">USM 357</div>
+        </div>
+
+        <!-- Passenger / Door Side (90 mm = 9.0 cm) -->
+        <div class="bus-panel bus-side">
+          <div class="windows-row">
+            <div class="door-win"></div>
+            <div class="win"></div>
+            <div class="win"></div>
+            <div class="win"></div>
+          </div>
+          <div style="padding-left: 17mm; margin-top: -8.5mm;">
+            <div class="bus-brand">USM CAMPUS SHUTTLE</div>
+            <div class="bus-sub">GREEN TRANSIT · ROUTE A (DEWAN KULIAH)</div>
+          </div>
+          <div class="wheel" style="left: 18mm;"></div>
+          <div class="wheel" style="right: 12mm;"></div>
+        </div>
+
+        <!-- Rear (30 mm = 3.0 cm!) -->
+        <div class="bus-panel bus-rear">
+          <div class="windshield" style="height: 10mm; margin-top: 4.5mm;">
+            <div class="dest-led" style="color: #f87171;">STOP 01</div>
+          </div>
+          <div class="headlights" style="margin-top: 9mm;">
+            <div class="hl tl"></div>
+            <div class="hl tl"></div>
+          </div>
+          <div class="plate">USM 357</div>
+        </div>
+
+        <!-- Driver Side (90 mm = 9.0 cm) -->
+        <div class="bus-panel bus-side">
+          <div class="windows-row">
+            <div class="win"></div>
+            <div class="win"></div>
+            <div class="win"></div>
+            <div class="win"></div>
+          </div>
+          <div class="bus-brand">USM CAMPUS SHUTTLE</div>
+          <div class="bus-sub">UNIVERSITI SAINS MALAYSIA · RAPID LINK</div>
+          <div class="wheel" style="left: 12mm;"></div>
+          <div class="wheel" style="right: 18mm;"></div>
+        </div>
+
+        <!-- Tape Tab -->
+        <div class="bus-panel bus-tab">TAPE TAB</div>
+      </div>
+    </div>
+
+    <!-- ROW 2: BUS ROOF (9.0 x 3.0 cm) + MAIN SHELTER BACK-WALL HEADER (16.6 x 2.8 cm) -->
+    <div class="row-flex">
+      <div>
+        <div class="cut-note">✂ 2. BUS ROOF TOP (9.0 × 3.6 cm — tape on top of 2-layer styrofoam bus)</div>
+        <div class="bus-roof">
+          <div>
+            <div style="font-size: 9pt; font-weight: 900; color: #3b0764; letter-spacing: 0.06em;">SHUTTLE 01</div>
+            <div style="font-size: 6pt; font-weight: 700; color: #64748b;">USM CAMPUS TRANSIT</div>
+          </div>
+          <div class="ac-unit">A/C UNIT</div>
+        </div>
+      </div>
+
+      <div>
+        <div class="cut-note">✂ 3. MAIN SHELTER BACK-WALL SIGN (16.6 × 2.8 cm — tape across top-front of your 18 × 10 cm Back Wall)</div>
+        <div class="shelter-sign">
+          <div>
+            <div style="font-size: 7pt; font-weight: 700; color: #fcd34d; letter-spacing: 0.14em;">UNIVERSITI SAINS MALAYSIA · SMART TRANSIT</div>
+            <div style="font-size: 14pt; font-weight: 900; letter-spacing: 0.02em; margin-top: 0.8mm;">DEWAN KULIAH · STOP 1</div>
+          </div>
+          <div style="text-align: right;">
+            <div style="background: #4f46e5; padding: 1.2mm 3mm; border-radius: 1.5mm; font-size: 7.5pt; font-weight: 800;">CAMPUSFLOW LIVE</div>
+            <div style="font-size: 6pt; color: #cbd5e1; margin-top: 1mm;">Shuttle Loop A &amp; B</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ROW 3: DOORWAY SIGNS + FOLD-OVER SERVO FLAG + LED WINDOW FRAME -->
+    <div class="row-flex" style="align-items: flex-end;">
+      <div>
+        <div class="cut-note">✂ 4. LEFT &amp; RIGHT DOORWAY SIGNS</div>
+        <div style="display: flex; gap: 3mm;">
+          <div class="cut-box door-badge" style="background: #059669;">
+            <div style="font-size: 6pt; opacity: 0.9; letter-spacing: 0.1em;">ENTRANCE</div>
+            <div style="font-size: 9.5pt; margin-top: 0.4mm;">→ ENTER</div>
+          </div>
+          <div class="cut-box door-badge" style="background: #4f46e5;">
+            <div style="font-size: 6pt; opacity: 0.9; letter-spacing: 0.1em;">PLATFORM</div>
+            <div style="font-size: 9.5pt; margin-top: 0.4mm;">BOARD →</div>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div class="cut-note">✂ 5. SERVO FLIP-UP FLAG (fold in half around servo stick/arm!)</div>
+        <div class="servo-flag">
+          <div class="servo-half">
+            <div style="font-size: 6pt; font-weight: 700; color: #a7f3d0; letter-spacing: 0.1em;">BAY STATUS</div>
+            <div style="font-size: 9.5pt; font-weight: 900;">BUS ARRIVED</div>
+          </div>
+          <div class="servo-half" style="border-right: none;">
+            <div style="font-size: 6pt; font-weight: 700; color: #a7f3d0; letter-spacing: 0.1em;">BOARD NOW</div>
+            <div style="font-size: 9.5pt; font-weight: 900;">BUS ARRIVED</div>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div class="cut-note">✂ 6. SLOPED KIOSK BEACON FACE (6.8 × 4.6 cm)</div>
+        <div class="cut-box led-bezel">
+          <div style="font-size: 5.8pt; font-weight: 800; letter-spacing: 0.12em; color: #94a3b8;">CROWD STATUS BEACON</div>
+          <div class="led-cutout-guide">✂ CUT OUT SQUARE (4.2 × 2.8 cm)<br/>&amp; TAPE 2-PLY WHITE TISSUE BEHIND</div>
+          <div style="width: 52mm; display: flex; justify-content: space-between; font-size: 5.5pt; font-weight: 800;">
+            <span style="color: #4ade80;">● GREEN: QUIET</span>
+            <span style="color: #facc15;">● AMBER: MOD</span>
+            <span style="color: #f87171;">● RED: BUSY</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ROW 4: ROAD SHUTTLE BAY DECAL (14 x 5.2 cm) + 4 STAND-UP STUDENT RIDERS -->
+    <div class="row-flex" style="align-items: flex-end;">
+      <div>
+        <div class="cut-note">✂ 7. ROAD SHUTTLE BAY DECAL (14.0 × 5.2 cm — tape straight onto your front road strip!)</div>
+        <div class="cut-box road-bay">
+          <div class="road-bay-inner">
+            <div style="font-size: 13pt; font-weight: 900; letter-spacing: 0.14em;">USM SHUTTLE BAY</div>
+            <div style="font-size: 7pt; font-weight: 700; color: #cbd5e1; margin-top: 1mm; letter-spacing: 0.1em;">STOP HERE FOR BOARDING · KEEP CLEAR</div>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div class="cut-note">✂ 8. STAND-UP MINI RIDERS (fold grey tab 90° flat &amp; tape to a 10-sen/20-sen coin to slide through doors!)</div>
+        <div class="riders-group">
+          <div class="cut-box rider-card">
+            <svg width="46" height="96" viewBox="0 0 46 96">
+              <circle cx="23" cy="18" r="11" fill="#f59e0b"/>
+              <rect x="11" y="32" width="24" height="34" rx="7" fill="#4f46e5"/>
+              <rect x="13" y="64" width="8" height="26" rx="3" fill="#1e293b"/>
+              <rect x="25" y="64" width="8" height="26" rx="3" fill="#1e293b"/>
+            </svg>
+            <div class="rider-base-fold">FOLD 90°<br/>(COIN BASE)</div>
+          </div>
+
+          <div class="cut-box rider-card">
+            <svg width="46" height="96" viewBox="0 0 46 96">
+              <circle cx="23" cy="18" r="11" fill="#f59e0b"/>
+              <rect x="11" y="32" width="24" height="34" rx="7" fill="#059669"/>
+              <rect x="13" y="64" width="8" height="26" rx="3" fill="#1e293b"/>
+              <rect x="25" y="64" width="8" height="26" rx="3" fill="#1e293b"/>
+            </svg>
+            <div class="rider-base-fold">FOLD 90°<br/>(COIN BASE)</div>
+          </div>
+
+          <div class="cut-box rider-card">
+            <svg width="46" height="96" viewBox="0 0 46 96">
+              <circle cx="23" cy="18" r="11" fill="#f59e0b"/>
+              <rect x="11" y="32" width="24" height="34" rx="7" fill="#0284c7"/>
+              <rect x="13" y="64" width="8" height="26" rx="3" fill="#1e293b"/>
+              <rect x="25" y="64" width="8" height="26" rx="3" fill="#1e293b"/>
+            </svg>
+            <div class="rider-base-fold">FOLD 90°<br/>(COIN BASE)</div>
+          </div>
+
+          <div class="cut-box rider-card">
+            <svg width="46" height="96" viewBox="0 0 46 96">
+              <circle cx="23" cy="18" r="11" fill="#f59e0b"/>
+              <rect x="11" y="32" width="24" height="34" rx="7" fill="#dc2626"/>
+              <rect x="13" y="64" width="8" height="26" rx="3" fill="#1e293b"/>
+              <rect x="25" y="64" width="8" height="26" rx="3" fill="#1e293b"/>
+            </svg>
+            <div class="rider-base-fold">FOLD 90°<br/>(COIN BASE)</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>
