@@ -9,10 +9,12 @@ import {
   MapPin,
   ArrowUpRight,
   AlertCircle,
+  DoorClosed,
+  DoorOpen,
   Monitor,
+  WifiOff,
   BarChart3,
   Radio,
-  CheckCircle2,
 } from 'lucide-react';
 import {
   Chart as ChartJS,
@@ -28,6 +30,9 @@ import {
 } from 'chart.js';
 import { Bar, Line } from 'react-chartjs-2';
 import { supabase, hasSupabaseConfig } from './supabaseClient';
+import { summariseBoarding, serviceReport, isRealStop, SEND_ANOTHER_BUS_AT } from './boarding';
+import { buildInsights } from './insights';
+import { isStopOffline, isGateClosed } from './stopStatus';
 
 ChartJS.register(
   CategoryScale,
@@ -42,6 +47,17 @@ ChartJS.register(
 );
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000').replace(/\/$/, '');
+
+const BOARDING_WINDOW_MS = 60 * 60 * 1000;
+// Load a little more than we report, so a bus that arrived just before the hour keeps its riders
+const BOARDING_FETCH_MS = BOARDING_WINDOW_MS + 10 * 60 * 1000;
+
+function mergeById(oldRows, newRows, timeKey) {
+  const byId = new Map(oldRows.map((r) => [r.id, r]));
+  newRows.forEach((r) => byId.set(r.id, r));
+  const oldest = Date.now() - BOARDING_FETCH_MS;
+  return [...byId.values()].filter((r) => new Date(r[timeKey]).getTime() >= oldest);
+}
 
 const STOP_DISPLAY_NAMES = {
   USM_DK_STOP_1: 'Dewan Kuliah · Stop 1',
@@ -212,13 +228,22 @@ export default function App() {
   const [connected, setConnected] = useState(false);
   const [lastSyncTime, setLastSyncTime] = useState(null);
   const [, setClockTick] = useState(0);
+  const [boardingLog, setBoardingLog] = useState({ tel: [], bus: [] });
 
   const highestTelIdRef = useRef(0);
   const highestBusIdRef = useRef(0);
   const fastPollBusyRef = useRef(false);
 
+  const addToBoardingLog = useCallback((tel, bus) => {
+    setBoardingLog((prev) => ({
+      tel: tel.length ? mergeById(prev.tel, tel, 'created_at') : prev.tel,
+      bus: bus.length ? mergeById(prev.bus, bus, 'arrived_at') : prev.bus,
+    }));
+  }, []);
+
   const applyIncomingTelemetryRow = useCallback((row) => {
     if (!row || row.is_synthetic) return;
+    addToBoardingLog([row], []);
     const rowId = Number(row.id || 0);
     if (rowId > 0 && rowId <= highestTelIdRef.current) return;
     if (rowId > 0) highestTelIdRef.current = rowId;
@@ -236,10 +261,11 @@ export default function App() {
         recent_telemetry_stream: nextStream,
       };
     });
-  }, []);
+  }, [addToBoardingLog]);
 
   const applyIncomingBusRow = useCallback((row) => {
     if (!row) return;
+    addToBoardingLog([], [row]);
     const rowId = Number(row.id || 0);
     if (rowId > 0 && rowId <= highestBusIdRef.current) return;
     if (rowId > 0) highestBusIdRef.current = rowId;
@@ -263,7 +289,7 @@ export default function App() {
         recent_bus_arrivals: nextArrivals,
       };
     });
-  }, []);
+  }, [addToBoardingLog]);
 
   // Direct 35ms Singapore Supabase HTTP/2 delta check
   const pollSupabaseDirectFast = useCallback(async () => {
@@ -277,13 +303,13 @@ export default function App() {
           .eq('is_synthetic', false)
           .gt('id', highestTelIdRef.current)
           .order('id', { ascending: false })
-          .limit(5),
+          .limit(50),
         supabase
           .from('bus_arrivals')
           .select('*')
           .gt('id', highestBusIdRef.current)
           .order('id', { ascending: false })
-          .limit(3),
+          .limit(20),
       ]);
 
       if (telRes.data && telRes.data.length > 0) {
@@ -317,6 +343,19 @@ export default function App() {
           .limit(15),
       ]);
 
+      const since = new Date(Date.now() - BOARDING_FETCH_MS).toISOString();
+      const [logTel, logBus] = await Promise.all([
+        supabase
+          .from('telemetry_logs')
+          .select('id,created_at,passenger_count')
+          .eq('is_synthetic', false)
+          .gte('created_at', since)
+          .order('id', { ascending: false })
+          .limit(1000),
+        supabase.from('bus_arrivals').select('*').gte('arrived_at', since).order('id', { ascending: false }).limit(200),
+      ]);
+      addToBoardingLog(logTel.data || [], logBus.data || []);
+
       const recentDesc = telRes.data || [];
       const busDesc = busRes.data || [];
       if (recentDesc.length > 0) {
@@ -348,7 +387,7 @@ export default function App() {
     } catch (e) {
       // fallback to API
     }
-  }, []);
+  }, [addToBoardingLog]);
 
   const fetchLive = useCallback(async () => {
     try {
@@ -387,10 +426,21 @@ export default function App() {
 
   const fetchAnalytics = useCallback(async () => {
     try {
+      if (hasSupabaseConfig && supabase) {
+        const { data } = await supabase
+          .from('telemetry_logs')
+          .select('created_at,passenger_count,is_raining,is_synthetic')
+          .eq('is_synthetic', true)
+          .order('id', { ascending: false })
+          .limit(1000);
+        const built = buildInsights(data || []);
+        if (built) {
+          setAnalytics(built);
+          return;
+        }
+      }
       const res = await fetch(`${API_BASE}/api/analytics/hourly`);
-      if (!res.ok) return;
-      const data = await res.json();
-      setAnalytics(data);
+      if (res.ok) setAnalytics(await res.json());
     } catch (err) {
       // ignore transient glitches
     }
@@ -404,7 +454,7 @@ export default function App() {
     const fastSupabaseInterval = hasSupabaseConfig ? setInterval(pollSupabaseDirectFast, 350) : null;
     const liveInterval = setInterval(fetchLive, hasSupabaseConfig ? 15000 : 2000);
     const analyticsInterval = setInterval(fetchAnalytics, 25000);
-    const relativeTimeTicker = setInterval(() => setClockTick((t) => t + 1), 10000);
+    const relativeTimeTicker = setInterval(() => setClockTick((t) => t + 1), 5000);
 
     let channel = null;
     if (hasSupabaseConfig && supabase) {
@@ -459,6 +509,17 @@ export default function App() {
   const shuttleAtBay = Boolean(liveData?.shuttle_at_bay);
   const weatherInfo = getWeatherSummary(isRaining, telemetry.rain_adc, telemetry.temperature_c);
   const stopName = getFriendlyStopName(telemetry.stop_id);
+
+  const boarding = useMemo(() => summariseBoarding(boardingLog.tel, boardingLog.bus), [boardingLog]);
+  const visitById = new Map(boarding.visits.map((v) => [v.id, v]));
+  const lastVisit = boarding.visits.find((v) => v.leftBehind !== null && isRealStop(v));
+  const service = serviceReport(boarding, Date.now() - BOARDING_WINDOW_MS);
+  const offline = isStopOffline(telemetry.created_at, Date.now());
+  const gateClosed = isGateClosed(pax, maxCap);
+  const GateIcon = gateClosed ? DoorClosed : DoorOpen;
+  const boardedNow = boarding.current?.boarded ?? 0;
+  const sendAnotherBus =
+    !shuttleAtBay && Boolean(lastVisit) && lastVisit.leftBehind >= SEND_ANOTHER_BUS_AT && pax >= SEND_ANOTHER_BUS_AT;
 
   const crowdMeta =
     pax >= maxCap
@@ -561,6 +622,15 @@ export default function App() {
     },
   };
 
+  const serviceBuses = service.buses.slice(0, 8).reverse();
+  const serviceChartData = {
+    labels: serviceBuses.map((v) => formatClockTime(v.arrivedAt)),
+    datasets: [
+      { label: 'Boarded', data: serviceBuses.map((v) => v.boarded), backgroundColor: '#059669', borderRadius: 4, maxBarThickness: 56 },
+      { label: 'Left behind', data: serviceBuses.map((v) => v.leftBehind ?? 0), backgroundColor: '#FB7185', borderRadius: 4, maxBarThickness: 56 },
+    ],
+  };
+
   const groupedChartOpts = {
     ...lightChartOpts,
     plugins: {
@@ -571,6 +641,14 @@ export default function App() {
         align: 'end',
         labels: { color: '#52525B', boxWidth: 10, boxHeight: 10, usePointStyle: true, pointStyle: 'circle', font: { size: 11 } },
       },
+    },
+  };
+
+  const serviceChartOpts = {
+    ...groupedChartOpts,
+    scales: {
+      x: { ...lightChartOpts.scales.x, stacked: true, ticks: { ...lightChartOpts.scales.x.ticks, maxTicksLimit: 8 } },
+      y: { ...lightChartOpts.scales.y, stacked: true },
     },
   };
 
@@ -592,6 +670,11 @@ export default function App() {
             </div>
           </div>
           <div className="flex items-center gap-3">
+            {offline ? (
+              <span className="inline-flex items-center gap-2 text-xs font-semibold text-amber-300 bg-amber-500/10 border border-amber-400/30 px-3 py-1.5 rounded-full">
+                <WifiOff className="w-3.5 h-3.5" /> Offline
+              </span>
+            ) : (
             <span className="inline-flex items-center gap-2 text-xs font-medium text-emerald-400 bg-emerald-500/10 border border-emerald-500/25 px-3 py-1.5 rounded-full">
               <span className="relative flex h-2 w-2">
                 <span className="live-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400" />
@@ -599,6 +682,7 @@ export default function App() {
               </span>
               Live
             </span>
+            )}
             <button
               onClick={() => setActiveTab('live')}
               className="text-xs font-medium text-zinc-400 hover:text-white border border-white/15 px-3 py-1.5 rounded-lg transition"
@@ -610,6 +694,21 @@ export default function App() {
 
         {/* Main Giant Transit Readout */}
         <div className="my-auto py-8 space-y-6 max-w-4xl w-full mx-auto">
+          {offline ? (
+            <div className="rounded-xl bg-amber-500/15 border border-amber-400/40 px-5 py-3.5 flex items-center gap-3 text-amber-200">
+              <WifiOff className="w-5 h-5 shrink-0" />
+              <span className="text-sm sm:text-base font-semibold">
+                Stop is offline. Numbers are from {formatRelativeTime(telemetry.created_at)}.
+              </span>
+            </div>
+          ) : (
+            gateClosed && (
+              <div className="rounded-xl bg-rose-500 px-5 py-3.5 flex items-center gap-3 text-white">
+                <DoorClosed className="w-6 h-6 shrink-0" />
+                <span className="text-base sm:text-lg font-bold">Entrance closed: the stop is full</span>
+              </div>
+            )
+          )}
           {shuttleAtBay ? (
             <div className="rounded-2xl bg-emerald-500 text-zinc-950 px-6 py-5 flex items-center justify-between shadow-2xl shadow-emerald-500/20">
               <div className="flex items-center gap-4">
@@ -619,7 +718,10 @@ export default function App() {
                   <div className="text-2xl sm:text-4xl font-extrabold tracking-tight">SHUTTLE AT BAY · BOARDING</div>
                 </div>
               </div>
-              <CheckCircle2 className="w-9 h-9 hidden sm:block" />
+              <div className="text-right shrink-0">
+                <div className="text-4xl font-extrabold font-mono-num">{boardedNow}</div>
+                <div className="text-xs font-bold uppercase tracking-[0.14em] opacity-80">Boarded</div>
+              </div>
             </div>
           ) : (
             <div className="rounded-2xl bg-white/[0.04] border border-white/10 px-6 py-4 flex items-center justify-between">
@@ -627,7 +729,23 @@ export default function App() {
                 <Bus className="w-6 h-6 text-zinc-400" />
                 <span className="text-lg sm:text-xl font-semibold text-zinc-200">Next Shuttle En Route</span>
               </div>
-              <span className="text-sm text-zinc-400">Last arrival: {formatRelativeTime(liveData?.last_bus_arrived_at)}</span>
+              <div className="text-sm text-zinc-400 text-right">
+                <div>Last arrival: {formatRelativeTime(liveData?.last_bus_arrived_at)}</div>
+                {lastVisit && (
+                  <div className="text-zinc-200 font-semibold">
+                    {lastVisit.boarded} boarded · {lastVisit.leftBehind} left behind
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {sendAnotherBus && (
+            <div className="rounded-xl bg-rose-500/15 border border-rose-400/40 px-5 py-3.5 flex items-center gap-3 text-rose-200">
+              <Bus className="w-5 h-5 shrink-0" />
+              <span className="text-sm sm:text-base font-semibold">
+                Send another bus: {lastVisit.leftBehind} riders could not board the last one.
+              </span>
             </div>
           )}
 
@@ -726,7 +844,7 @@ export default function App() {
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <span className="font-extrabold text-[15px] tracking-tight text-zinc-900">CampusFlow</span>
-                <span className="hidden sm:inline-flex items-center gap-1 text-xs font-medium text-zinc-500 bg-zinc-100 px-2 py-0.5 rounded-md">
+                <span className="hidden lg:inline-flex items-center gap-1 text-xs font-medium text-zinc-500 bg-zinc-100 px-2 py-0.5 rounded-md">
                   <MapPin className="w-3 h-3 text-zinc-400" />
                   {stopName}
                 </span>
@@ -736,7 +854,7 @@ export default function App() {
           </div>
 
           {/* Segmented View Switcher */}
-          <div className="flex items-center gap-1 bg-zinc-100 p-1 rounded-xl border border-zinc-200/70 text-xs font-semibold">
+          <div className="flex items-center gap-1 bg-zinc-100 p-1 rounded-xl border border-zinc-200/70 text-xs font-semibold whitespace-nowrap">
             <button
               onClick={() => setActiveTab('live')}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition ${
@@ -766,17 +884,21 @@ export default function App() {
           </div>
 
           {/* Minimal Live Status */}
-          <div className="hidden md:flex items-center gap-2 text-xs">
+          <div className="hidden md:flex items-center gap-2 text-xs whitespace-nowrap">
             <span
               className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-full font-medium ${
-                connected ? 'text-emerald-700 bg-emerald-50 ring-1 ring-emerald-200/80' : 'text-zinc-500 bg-zinc-100'
+                offline
+                  ? 'text-amber-800 bg-amber-50 ring-1 ring-amber-200'
+                  : connected
+                  ? 'text-emerald-700 bg-emerald-50 ring-1 ring-emerald-200/80'
+                  : 'text-zinc-500 bg-zinc-100'
               }`}
             >
               <span className="relative flex h-2 w-2">
-                {connected && <span className="live-ping absolute inline-flex h-full w-full rounded-full bg-emerald-500" />}
-                <span className={`relative inline-flex rounded-full h-2 w-2 ${connected ? 'bg-emerald-500' : 'bg-zinc-400'}`} />
+                {connected && !offline && <span className="live-ping absolute inline-flex h-full w-full rounded-full bg-emerald-500" />}
+                <span className={`relative inline-flex rounded-full h-2 w-2 ${offline ? 'bg-amber-500' : connected ? 'bg-emerald-500' : 'bg-zinc-400'}`} />
               </span>
-              {connected ? 'Live' : 'Connecting'}
+              {offline ? 'Offline' : connected ? 'Live' : 'Connecting'}
             </span>
             {lastSyncTime && <span className="text-zinc-400 font-mono-num">{formatClockTime(lastSyncTime.toISOString())}</span>}
           </div>
@@ -784,6 +906,14 @@ export default function App() {
       </nav>
 
       <main className="max-w-6xl mx-auto px-4 sm:px-6 py-6 space-y-5">
+        {offline && (
+          <div role="status" className="rounded-xl bg-amber-50 border border-amber-200 px-5 py-3 flex items-center gap-3 text-sm text-amber-900">
+            <WifiOff className="w-4 h-4 shrink-0 text-amber-600" />
+            <span>
+              <span className="font-bold">The stop is offline.</span> Last reading: {formatRelativeTime(telemetry.created_at)}. The numbers below may be out of date.
+            </span>
+          </div>
+        )}
         {activeTab === 'live' ? (
           <>
             {/* Asymmetric 7 : 5 Hero Bento */}
@@ -835,6 +965,17 @@ export default function App() {
                         />
                       ))}
                     </div>
+
+                    {!offline && (
+                      <div
+                        className={`flex items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-sm font-semibold ${
+                          gateClosed ? 'bg-rose-600 text-white' : 'bg-zinc-50 text-zinc-700 border border-zinc-100'
+                        }`}
+                      >
+                        <GateIcon className="w-4 h-4 shrink-0" />
+                        {gateClosed ? 'Entrance closed: the stop is full' : 'Entrance open'}
+                      </div>
+                    )}
 
                     <div className="flex items-center justify-between text-xs text-zinc-500 pt-1">
                       <span>Arrival pace: ~{prediction.effective_arrival_rate_per_min} riders/min</span>
@@ -915,11 +1056,28 @@ export default function App() {
                           Boarding Now
                         </div>
                         <div className="text-2xl font-extrabold tracking-tight">Shuttle Arrived at Bay</div>
+                        <p className="text-sm text-emerald-50 mt-1">
+                          <span className="font-bold font-mono-num">{boardedNow}</span> boarded,{' '}
+                          <span className="font-bold font-mono-num">{pax}</span> still waiting
+                        </p>
                       </>
                     ) : (
                       <>
                         <div className="text-2xl font-bold tracking-tight text-zinc-900">No Shuttle at Bay</div>
-                        <p className="text-xs text-zinc-500 mt-1">Updates immediately when a shuttle pulls in.</p>
+                        {lastVisit ? (
+                          <p className="text-sm text-zinc-600 mt-1">
+                            Last bus: <span className="font-bold text-zinc-900">{lastVisit.boarded} boarded</span>,{' '}
+                            <span className="font-bold text-zinc-900">{lastVisit.leftBehind} left behind</span>
+                          </p>
+                        ) : (
+                          <p className="text-xs text-zinc-500 mt-1">Updates immediately when a shuttle pulls in.</p>
+                        )}
+                        {sendAnotherBus && (
+                          <p className="mt-3 inline-flex items-center gap-2 text-xs font-semibold text-rose-700 bg-rose-50 ring-1 ring-rose-200 px-2.5 py-1.5 rounded-lg">
+                            <AlertCircle className="w-4 h-4 shrink-0" />
+                            Send another bus: {lastVisit.leftBehind} riders could not board
+                          </p>
+                        )}
                       </>
                     )}
                   </div>
@@ -932,6 +1090,16 @@ export default function App() {
                     <span>Last shuttle arrival</span>
                     <span className={`font-semibold ${shuttleAtBay ? 'text-white' : 'text-zinc-800'}`}>
                       {formatRelativeTime(liveData?.last_bus_arrived_at)}
+                    </span>
+                  </div>
+                  <div
+                    className={`text-xs flex items-center justify-between pt-2 ${
+                      shuttleAtBay ? 'text-emerald-100' : 'text-zinc-500'
+                    }`}
+                  >
+                    <span>Left without a bus, last hour</span>
+                    <span className={`font-semibold font-mono-num ${shuttleAtBay ? 'text-white' : 'text-zinc-800'}`}>
+                      {service.gaveUp}
                     </span>
                   </div>
                 </div>
@@ -1015,7 +1183,9 @@ export default function App() {
                         <div>
                           <div className="text-xs font-semibold text-zinc-900">Shuttle Arrived</div>
                           <div className="text-[11px] text-zinc-500">
-                            {b.waiting_before_boarding} {b.waiting_before_boarding === 1 ? 'rider' : 'riders'} waiting
+                            {b.waiting_before_boarding} waiting
+                            {visitById.has(b.id) && ` · ${visitById.get(b.id).boarded} boarded`}
+                            {visitById.get(b.id)?.leftBehind != null && ` · ${visitById.get(b.id).leftBehind} left behind`}
                           </div>
                         </div>
                       </div>
@@ -1039,7 +1209,7 @@ export default function App() {
               <div>
                 <h1 className="text-xl font-extrabold tracking-tight text-zinc-900">Ridership Insights</h1>
                 <p className="text-xs text-zinc-500 mt-0.5">
-                  Peak campus hours and rainy-weather demand patterns · 14-day campus baseline
+                  How well buses serve the stop, and when it gets busy
                 </p>
               </div>
               <button
@@ -1050,12 +1220,54 @@ export default function App() {
               </button>
             </div>
 
+            <div className="bg-white rounded-2xl border border-zinc-200/80 shadow-[0_1px_2px_rgba(0,0,0,0.03)] p-6 space-y-5">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div>
+                  <h2 className="text-sm font-bold text-zinc-900">Bus Service Report</h2>
+                  <p className="text-xs text-zinc-500">Live sensor data from the last hour</p>
+                </div>
+                {service.finishedBuses > 0 && (
+                  <span
+                    className={`text-xs font-semibold px-3 py-1 rounded-full ring-1 ${
+                      service.busesLeavingPeople
+                        ? 'bg-rose-50 text-rose-700 ring-rose-200'
+                        : 'bg-emerald-50 text-emerald-700 ring-emerald-200'
+                    }`}
+                  >
+                    {service.busesLeavingPeople
+                      ? `${service.busesLeavingPeople} of ${service.finishedBuses} buses left people behind`
+                      : 'Every bus cleared the stop'}
+                  </span>
+                )}
+              </div>
+              <dl className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                {[
+                  ['Boarded per bus', service.boardedPerBus === null ? '-' : service.boardedPerBus.toFixed(1)],
+                  ['Left behind by buses', service.leftBehind],
+                  ['Gave up waiting', service.gaveUp],
+                  ['Minutes between buses', service.minutesBetweenBuses === null ? '-' : service.minutesBetweenBuses.toFixed(1)],
+                ].map(([label, value]) => (
+                  <div key={label} className="rounded-xl bg-zinc-50 border border-zinc-100 px-4 py-3">
+                    <dt className="text-xs text-zinc-500">{label}</dt>
+                    <dd className="text-2xl font-extrabold font-mono-num text-zinc-900 mt-0.5">{value}</dd>
+                  </div>
+                ))}
+              </dl>
+              {service.buses.length ? (
+                <div className="h-56">
+                  <Bar data={serviceChartData} options={serviceChartOpts} />
+                </div>
+              ) : (
+                <p className="py-8 text-center text-xs text-zinc-500">No buses in the last hour.</p>
+              )}
+            </div>
+
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
               <div className="lg:col-span-7 bg-white rounded-2xl border border-zinc-200/80 shadow-[0_1px_2px_rgba(0,0,0,0.03)] p-6">
                 <div className="flex items-center justify-between mb-4">
                   <div>
                     <h2 className="text-sm font-bold text-zinc-900">24-Hour Peak Demand</h2>
-                    <p className="text-xs text-zinc-400">Highlighted bars indicate USM peak lecture-changeover hours</p>
+                    <p className="text-xs text-zinc-400">Simulated 14-day campus data. The three busiest hours are highlighted.</p>
                   </div>
                 </div>
                 <div className="h-72">
@@ -1066,7 +1278,7 @@ export default function App() {
               <div className="lg:col-span-5 bg-white rounded-2xl border border-zinc-200/80 shadow-[0_1px_2px_rgba(0,0,0,0.03)] p-6">
                 <div className="mb-4">
                   <h2 className="text-sm font-bold text-zinc-900">Weather Impact on Ridership</h2>
-                  <p className="text-xs text-zinc-400">Average waiting riders during dry vs. rainy conditions</p>
+                  <p className="text-xs text-zinc-400">Simulated 14-day campus data, dry and rainy hours</p>
                 </div>
                 <div className="h-72">
                   <Bar data={weatherChartData} options={groupedChartOpts} />

@@ -2,7 +2,7 @@
 
 **Course:** CPC357 — IoT Architecture & Smart Applications (School of Computer Sciences, Universiti Sains Malaysia)  
 **UN SDG Alignment:** **SDG 11 — Sustainable Cities and Communities (Target 11.2: Safe, Affordable, Accessible, and Sustainable Public Transport)**  
-**YouTube Demonstration Video:** *[Insert Unlisted/Public YouTube Demo URL Here Before Final PDF Export]*  
+**YouTube Demonstration Video:** *(add the link here)*  
 **Live Web Dashboard (Vercel Cloud):** https://campusflow-usm-iot.vercel.app/  
 **Live Analytics API & Swagger Docs (Render Cloud):** https://campusflow-api-k8hk.onrender.com/docs
 
@@ -15,45 +15,51 @@ Campus shuttle stops experience sharp, unpredictable overcrowding during univers
 **CampusFlow** goes beyond passive people-counting by uniting a **4-modality edge IoT prototype**, **dual-core ESP32-S3 FreeRTOS resilience**, **privacy-preserving non-imaging sensing**, **end-to-end TLS security**, and a **weather-adjusted predictive analytics engine**:
 
 * **Proactive Weather-Adjusted Demand Forecasting ($T_{\text{cap}}$):** Combines rolling 3-minute passenger arrival rates ($R_{\text{base}}$) with tropical weather surge multipliers (`1.00x` Normal Dry, `1.15x` High Heat $\ge 33\,^\circ\text{C}$, `1.40x` Light Rain, `1.50x` Heavy Rain) to predict *minutes until shelter overflow* and trigger proactive shuttle dispatch alerts.
-* **Closed-Loop On-Site Edge Actuation:** Physical traffic-light crowding LEDs, an automated `SG90` **"BUS ARRIVING"** flag, and an audio chime run deterministically on **ESP32-S3 Core 1**, keeping on-site commuter feedback working even if Wi-Fi drops.
-* **Sub-2s Cloud Sync & Real-Time Dashboard:** **Core 0** streams TLS-encrypted JSON telemetry to **Supabase Cloud (AWS Singapore PostgreSQL + Realtime WebSockets)**, evaluated by **FastAPI (Render Cloud)** and visualized in **React + Chart.js (Vercel Cloud)**.
+* **Entrance Gate and On-Site Outputs:** Three crowd LEDs, an `SG90` entrance gate and a chime run on **ESP32-S3 Core 1**. The gate closes at **10 people** and opens again at **9**. The exit is never blocked. All of this keeps working if the Wi-Fi drops.
+* **Boarded, Left Behind, Gave Up:** An exit while a bus is in the bay counts as boarded. An exit without a bus counts as gave up waiting. When the bus leaves with 4 or more people still waiting, the dashboard advises sending another bus.
+* **Bus Service Report:** The Insights page shows boarded per bus, left behind, gave up waiting and minutes between buses for the last hour.
+* **Offline Warning:** The board sends a heartbeat every 9 seconds. The dashboard says "Offline" after 30 seconds without data.
+* **Cloud Sync & Real-Time Dashboard:** **Core 0** streams TLS-encrypted JSON telemetry to **Supabase Cloud (AWS Singapore PostgreSQL + Realtime WebSockets)**, evaluated by **FastAPI (Render Cloud)** and visualized in **React + Chart.js (Vercel Cloud)**.
 * **Transparent Historical Baseline (`is_synthetic`):** Separates the seeded 14-day USM lecture-changeover baseline (`is_synthetic = true`, 336 hourly records) from live physical sensor streams (`is_synthetic = false`).
 
 ---
 
 ## 2. Four-Layer IoT System Architecture
 
-![CampusFlow 4-Layer Architecture](docs/diagram_1_architecture.svg)
+![CampusFlow 4-Layer Architecture](docs/architecture_diagram.png)
+
+![What happens after one person is detected](docs/sequence_diagram.png)
 
 ---
 
 ## 3. Privacy-by-Design & End-to-End IoT Security
 
-CampusFlow addresses privacy (aligned with **PDPA Malaysia 2010**) and the **CIA Security Triad**:
+How CampusFlow handles privacy and security:
 
-* **Privacy-by-Design (Zero Cameras, Zero PII):** Uses non-imaging reflective IR beam-break sensors and ultrasonic distance pings instead of surveillance cameras or Wi-Fi MAC-address tracking. Zero student identities, faces, or personal metadata are ever collected or stored—only anonymous aggregate shelter counts.
-* **Confidentiality (Pinned TLS + Secret Isolation):** All hardware-to-cloud traffic uses **HTTPS TLS 1.2/1.3** with a **pinned Google Trust Services `GTS Root R4` X.509 CA certificate** (with NTP clock sync) to prevent Man-in-the-Middle (MITM) attacks. All Wi-Fi passwords, Supabase keys, and API keys are strictly isolated via `.gitignore` (`config.h`, `.env`) with sanitized `.example` templates committed.
+* **Privacy-by-Design (Zero Cameras, Zero PII):** Uses reflective IR sensors and ultrasonic distance pings instead of surveillance cameras or Wi-Fi MAC-address tracking. No names, faces or phone identifiers are collected or stored, only counts, distances and weather.
+* **Confidentiality (Pinned TLS + Secret Isolation):** All hardware-to-cloud traffic uses **HTTPS TLS 1.2/1.3** with a **pinned Google Trust Services `GTS Root R4` X.509 CA certificate** (with NTP clock sync) to prevent Man-in-the-Middle (MITM) attacks. Wi-Fi passwords and Supabase settings are kept out of the repository via `.gitignore` (`config.h`, `.env`) with sanitized `.example` templates committed.
 * **Access Control & Integrity:**
   * FastAPI write endpoints (`POST /api/telemetry`, `POST /api/bus-arrival`) require a valid **`X-API-Key`** header (returning **`HTTP 401 Unauthorized`** otherwise) and enforce strict Pydantic range validation.
   * Supabase PostgreSQL enforces **Row-Level Security (RLS)** on all 3 tables with append-only `SELECT` + `INSERT` policies on `telemetry_logs` and `bus_arrivals` (blocking `UPDATE`/`DELETE` via the public key).
+* **Known weaknesses:** The default `IOT_API_KEY` in this repository is public, so set your own before real use. The public database key can add rows, and the `alerts` table can also be edited with it. The Open-Meteo weather request uses plain HTTP.
 * **Availability:** Dual-core FreeRTOS task isolation guarantees local edge indicators operate uninterrupted during network outages, with automatic Wi-Fi reconnection on Core 0.
 
 ---
 
 ## 4. Hardware Components, Verified Pinout & Schematic
 
-![CampusFlow Verified Circuit Schematic](docs/diagram_2_wiring_schematic.svg)
+![CampusFlow Verified Circuit Schematic](docs/wiring_diagram.png)
 
 | Component | Model / Spec | Maker Feather AIoT S3 Pin | Power Rail | Role |
 | :--- | :--- | :--- | :--- | :--- |
 | **Microcontroller** | Cytron Maker Feather AIoT S3 (ESP32-S3) | Dual-Core MCU | USB-C 5V | Edge sensing, actuation & TLS Wi-Fi sync |
-| **Entrance Counter** | Reflective IR Module (`HW-201`) | `GPIO 4` (`A4`) | `3V3` + `GND` | Active-LOW passenger entry (`+1`, 400ms debounce) |
-| **Exit / Boarding Counter** | Reflective IR Module (`HW-201`) | `GPIO 5` (`A3`) | `3V3` + `GND` | Active-LOW passenger exit (`-1`, clamped $\ge 0$) |
-| **Bus Bay Radar** | Ultrasonic Sensor (`HC-SR04`) | `GPIO 6` (`A2` TRIG) / `GPIO 7` (`A5` ECHO) | `3V3` + `GND` | Median-of-3 distance (`< 8 cm` arrival, `> 15 cm` departure, 10s cooldown) |
+| **Entrance Counter** | Reflective IR Module (`HW-201`) | `GPIO 4` (`A4`) | `3V3` + `GND` | Active-LOW passenger entry (`+1`, 260 ms cooldown) |
+| **Exit / Boarding Counter** | Reflective IR Module (`HW-201`) | `GPIO 5` (`A3`) | `3V3` + `GND` | Active-LOW passenger exit (`-1`, never below 0) |
+| **Bus Bay Radar** | Ultrasonic Sensor (`HC-SR04`) | `GPIO 6` (`A2` TRIG) / `GPIO 7` (`A5` ECHO) | `3V3` + `GND` | Median-of-3 distance (`1–5 cm` arrival, `> 15 cm` departure, two readings in a row) |
 | **Temp & Humidity** | `DHT11` 3-Pin Module | `GPIO 8` (`MO`) | `3V3` + `GND` | Ambient shelter temp/humidity (precision $\mu\text{s}$ driver) |
 | **Rain Sensor** | `MH-RD` Pad + `LM393` Comparator | `GPIO 17` (`SCK`, `AO` pin) | `3V3` + `GND` | 12-bit analog rain intensity (`< 2600` = Rain, `< 1500` = Heavy) |
 | **Crowding LEDs** | Green, Yellow, Red LEDs + 2× `220 Ω` | `GPIO 15` (`TX`), `GPIO 16` (`RX`), `GPIO 21` (`21`) | Common `GND` | `0–3` Green, `4–6` Yellow, `7+` Red (mutually exclusive shared-cathode `220 Ω`) |
-| **Arrival Sign Actuator** | `SG90` Micro Servo | `GPIO 18` (`MI`, Timer 2) | **`USB` (5V)** + `GND` | Smooth `0° -> 90°` sweep for 5s + `servo.detach()` |
+| **Entrance Gate** | `SG90` Micro Servo | `GPIO 18` (`MI`) | **`USB` (5V)** + `GND` | Closes at 10 people after 1 s, opens at 9 after 0.5 s |
 | **Audio Chime** | Onboard Piezo Buzzer | `GPIO 12` (Built-in) | Onboard | 2-tone arrival chime (mute switch ON) |
 | **Demo Reset Button** | Onboard User Button | `GPIO 3` (`#3`, Built-in) | Onboard | Zeroes waiting count & clears alerts |
 
@@ -61,7 +67,11 @@ CampusFlow addresses privacy (aligned with **PDPA Malaysia 2010**) and the **CIA
 
 ## 5. Database Schema & Predictive Math
 
-![CampusFlow Database ER Schema](docs/diagram_3_database_er.svg)
+![CampusFlow Database ER Schema](docs/database_diagram.png)
+
+### Gate and boarding rules
+
+![Gate and boarding rules](docs/gate_and_boarding_rules.png)
 
 ### Weather-Adjusted Time-to-Capacity Formula
 * **Max Prototype Capacity:** $C_{\max} = 10$ *(configurable to 40 for full-scale USM stop)*
@@ -95,11 +105,11 @@ campusflow-usm-iot/
 │   ├── vercel.json
 │   └── .env.example                  # Copy to .env (git-ignored)
 ├── docs/
-│   ├── diagram_1_architecture.svg    # 4-Layer IoT Architecture diagram
-│   ├── diagram_2_wiring_schematic.svg# Verified hardware circuit schematic
-│   ├── diagram_3_database_er.svg     # Supabase PostgreSQL ER schema
-│   ├── master_wiring_reference.html  # Interactive offline breadboard wiring map
-│   └── report_and_video_notes.md     # Report & YouTube demo rubric checklist
+│   ├── architecture_diagram.png      # Four-layer architecture
+│   ├── sequence_diagram.png          # One person from sensor to dashboard
+│   ├── gate_and_boarding_rules.png   # Gate and boarding logic
+│   ├── wiring_diagram.png            # Wiring schematic
+│   └── database_diagram.png          # Database tables
 ├── render.yaml                       # One-click Render Cloud FastAPI blueprint
 └── .gitignore                        # Blocks .env, config.h, .venv, node_modules
 ```
@@ -132,6 +142,7 @@ campusflow-usm-iot/
    cd frontend
    cp .env.example .env          # Add VITE_API_BASE_URL, VITE_SUPABASE_URL, VITE_SUPABASE_ANON_KEY
    npm install
+   node src/boarding.test.mjs    # Checks the boarding, report, gate and offline rules
    npm run dev                   # Runs at http://localhost:5173
    ```
 4. **Hardware Firmware (Cytron Maker Feather AIoT S3):**

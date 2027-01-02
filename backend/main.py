@@ -509,7 +509,7 @@ async def get_hourly_analytics() -> Dict[str, Any]:
         async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.get(
                 f"{sb_url}/rest/v1/telemetry_logs",
-                params={"select": "created_at,passenger_count,is_raining,is_synthetic", "order": "created_at.desc", "limit": "1000"},
+                params={"is_synthetic": "eq.true", "select": "created_at,passenger_count,is_raining,is_synthetic", "order": "created_at.desc", "limit": "1000"},
                 headers=_sb_headers(sb_key),
             )
             resp.raise_for_status()
@@ -517,7 +517,7 @@ async def get_hourly_analytics() -> Dict[str, Any]:
             if not rows:
                 rows = LOCAL_SYNTHETIC_LOGS
     else:
-        rows = LOCAL_SYNTHETIC_LOGS + LOCAL_LIVE_LOGS
+        rows = LOCAL_SYNTHETIC_LOGS  # Live test rows would hide the daily pattern
 
     hourly_buckets: Dict[int, List[int]] = {h: [] for h in range(24)}
     dry_by_hour: Dict[int, List[int]] = {h: [] for h in range(24)}
@@ -580,7 +580,7 @@ async def get_hourly_analytics() -> Dict[str, Any]:
         })
 
     return {
-        "baseline_label": "Baseline: 14-Day Simulated USM Campus Profile + Live Sensor Stream",
+        "baseline_label": "Baseline: 14-Day Simulated USM Campus Profile",
         "total_records_analyzed": len(rows),
         "top_3_peak_hours": top3,
         "hourly_profile": hourly_averages,

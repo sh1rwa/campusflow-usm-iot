@@ -5,7 +5,7 @@
 // Architecture:
 //   - Core 1 (loop): Deterministic non-blocking edge sensing & actuation
 //     (2x IR passenger lanes, HC-SR04 ultrasonic bus bay, DHT11, MH-RD rain,
-//      3x Traffic-Light LEDs, SG90 arrival sign servo, onboard buzzer & #3 reset).
+//      3x Traffic-Light LEDs, SG90 entrance gate servo, onboard buzzer & #3 reset).
 //   - Core 0 (cloudSyncTask): Asynchronous Wi-Fi auto-reconnect & TLS HTTPS
 //     JSON pushes directly to Supabase Cloud PostgreSQL (and optional FastAPI)
 //     so Wi-Fi/TLS never blocks IR passenger counting by even 1 millisecond!
@@ -55,13 +55,24 @@ const unsigned long US_INTERVAL_MS      = 85;
 const unsigned long RAIN_INTERVAL_MS    = 80;
 const unsigned long DHT_INTERVAL_MS     = 2500;
 const unsigned long ARRIVAL_COOLDOWN_MS = 2500;
-const unsigned long SIGN_HOLD_MS        = 5000;
 const unsigned long HEARTBEAT_PUSH_MS   = 9000;  // <12s keeps Cloudflare TLS Keep-Alive socket warm 24/7!
 
-const float ARRIVAL_MIN_VALID_CM        = 0.05f; // Allow close-range (<2cm) hand/bus triggers cleanly
-const float ARRIVAL_THRESHOLD_CM        = 8.0f;
+const float ARRIVAL_MIN_VALID_CM        = 1.0f; // Sensor cannot measure this close, so smaller readings are false signals
+const float ARRIVAL_THRESHOLD_CM        = 5.0f; // Bus counts as arrived only when closer than this
 const float DEPARTURE_CLEAR_CM          = 15.0f;
 const int   RAIN_DETECTED_THRESHOLD     = 2600;
+
+// --- Entrance Gate (SG90) ---
+// The gate closes when this many people are inside. The count never goes above it.
+const int GATE_MAX_PEOPLE  = 10;
+// Change ONLY these two angles to adjust the gate. Move them 5 at a time.
+const int GATE_OPEN_ANGLE   = 100;  // Arm is up, people can enter
+const int GATE_CLOSED_ANGLE = 10;   // Arm is down across the entrance
+const int GATE_STEP_DEG     = 2;    // Small steps so the arm moves gently
+const unsigned long GATE_STEP_MS       = 20;
+const unsigned long GATE_CLOSE_WAIT_MS = 1000;  // Lets the last person get through first
+const unsigned long GATE_OPEN_WAIT_MS  = 500;
+const unsigned long GATE_SETTLE_MS     = 300;   // After moving, before the entrance counts again
 
 // --- Shared Telemetry State (Core 1 -> Core 0) ---
 portMUX_TYPE stateMux = portMUX_INITIALIZER_UNLOCKED;
@@ -80,7 +91,7 @@ volatile int   busWaitingSnap    = 0;
 volatile float busDistSnap       = 5.0f;
 
 // --- Core 1 Local Edge State ---
-Servo arrivalServo;
+Servo gateServo;
 
 int   passengerCount = 0;
 float latestTempC    = 27.4f;
@@ -107,13 +118,14 @@ int           lastDhtErr     = 0;
 int  consecutiveCloseCount = 0;
 int  consecutiveClearCount = 0;
 bool bayArmedForNextBus    = true;
-bool signIsRaised          = false;
-unsigned long signRaisedMs = 0;
+bool gateClosed            = false;
+unsigned long gateMatchMs  = 0;   // Last time the gate position matched the people count
+unsigned long gateStoppedMs = 0;  // Last time the gate arm stopped moving
 
 // Non-blocking Servo & Buzzer State Machines (0ms loop freeze!)
 bool          servoActive     = false;
-int           servoCurAngle   = 0;
-int           servoTgtAngle   = 0;
+int           servoCurAngle   = GATE_OPEN_ANGLE;
+int           servoTgtAngle   = GATE_OPEN_ANGLE;
 unsigned long lastServoStepMs = 0;
 
 int           chimeStage      = 0;
@@ -286,26 +298,27 @@ void startServoMoveNonBlocking(int toAngle) {
   if (servoTgtAngle == toAngle && !servoActive) return;
   servoTgtAngle = toAngle;
   if (!servoActive) {
-    arrivalServo.attach(SERVO_PIN, 500, 2400);
+    gateServo.attach(SERVO_PIN, 500, 2400);
     servoActive = true;
   }
   lastServoStepMs = 0;
 }
 
 void serviceServoAndChimeNonBlocking(unsigned long now) {
-  if (servoActive && (lastServoStepMs == 0 || (now - lastServoStepMs >= 10))) {
+  if (servoActive && (lastServoStepMs == 0 || (now - lastServoStepMs >= GATE_STEP_MS))) {
     lastServoStepMs = now;
     if (servoCurAngle < servoTgtAngle) {
-      servoCurAngle += 6;
+      servoCurAngle += GATE_STEP_DEG;
       if (servoCurAngle > servoTgtAngle) servoCurAngle = servoTgtAngle;
-      arrivalServo.write(servoCurAngle);
+      gateServo.write(servoCurAngle);
     } else if (servoCurAngle > servoTgtAngle) {
-      servoCurAngle -= 6;
+      servoCurAngle -= GATE_STEP_DEG;
       if (servoCurAngle < servoTgtAngle) servoCurAngle = servoTgtAngle;
-      arrivalServo.write(servoCurAngle);
+      gateServo.write(servoCurAngle);
     } else {
-      arrivalServo.detach();
+      gateServo.detach();
       servoActive = false;
+      gateStoppedMs = now;
     }
   }
 
@@ -644,10 +657,10 @@ void setup() {
 
   digitalWrite(TRIG_PIN, LOW);
 
-  arrivalServo.attach(SERVO_PIN, 500, 2400);
-  arrivalServo.write(0);
-  delay(300);
-  arrivalServo.detach();
+  gateServo.attach(SERVO_PIN, 500, 2400);
+  gateServo.write(GATE_OPEN_ANGLE);  // Start with the gate open
+  delay(500);
+  gateServo.detach();
 
   updateCrowdingLeds();
 
@@ -698,7 +711,9 @@ void loop() {
 
   // 1. Entrance IR Lane (+1)
   int entState = digitalRead(IR_ENTRANCE_PIN);
-  if (entState == LOW && lastEntranceState == HIGH && (now - lastEntranceMs >= IR_COOLDOWN_MS)) {
+  // The arm moves near this sensor, so do not count while the gate is closed or moving
+  bool entranceCounts = passengerCount < GATE_MAX_PEOPLE && !gateClosed && !servoActive && (now - gateStoppedMs >= GATE_SETTLE_MS);
+  if (entranceCounts && entState == LOW && lastEntranceState == HIGH && (now - lastEntranceMs >= IR_COOLDOWN_MS)) {
     passengerCount++;
     lastEntranceMs = now;
     updateCrowdingLeds();
@@ -730,10 +745,15 @@ void loop() {
   lastUserBtnState = userState;
   lastExtRstState  = extRst;
 
-  // 4. Lower Arrival Sign after 5-second non-blocking hold
-  if (signIsRaised && (now - signRaisedMs >= SIGN_HOLD_MS)) {
-    signIsRaised = false;
-    startServoMoveNonBlocking(0);
+  // 4. Entrance gate: closed while the stop is full. The exit is never blocked.
+  bool tooMany = passengerCount >= GATE_MAX_PEOPLE;
+  if (tooMany == gateClosed) {
+    gateMatchMs = now;
+  } else if (now - gateMatchMs >= (tooMany ? GATE_CLOSE_WAIT_MS : GATE_OPEN_WAIT_MS)) {
+    gateClosed  = tooMany;
+    gateMatchMs = now;
+    startServoMoveNonBlocking(gateClosed ? GATE_CLOSED_ANGLE : GATE_OPEN_ANGLE);
+    Serial.println(gateClosed ? "--- [GATE] Full -> entrance closed ---" : "--- [GATE] Space again -> entrance open ---");
   }
 
   // 5. Poll HC-SR04 Ultrasonic Bus Bay every 85 ms (0ms blocking!)
@@ -752,10 +772,6 @@ void loop() {
 
         queueBusArrivalPush(passengerCount, distCm);
         queueTelemetryPush("BUS_ARRIVAL");
-
-        startServoMoveNonBlocking(90);
-        signIsRaised = true;
-        signRaisedMs = now;
 
         tone(BUZZER_PIN, 1047, 140);
         chimeStage   = 1;
@@ -832,6 +848,7 @@ void loop() {
     Serial.print(passengerCount);
     Serial.print(" LED=");
     Serial.print(passengerCount <= 3 ? "GREEN" : (passengerCount <= 6 ? "YELLOW" : "RED"));
+    Serial.print(gateClosed ? " | Gate=CLOSED" : " | Gate=OPEN");
     Serial.print(" | IR_In=");
     Serial.print(digitalRead(IR_ENTRANCE_PIN));
     Serial.print(" IR_Out=");

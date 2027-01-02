@@ -1,5 +1,0 @@
-PASS 1 (/docs & all 4 endpoints): HTTP 200 OK (X-API-Key HTTP 401 guard verified)
-PASS 2 (Rain-Surge Math): Dry T_cap = 14.29 min -> Rain T_cap = 10.2 min (-28.6% reduction, 1.40x multiplier)
-PASS 2b (Alert Fired): Predicted overcrowding in 10.2 mins due to rain surge (1.40x) — recommend dispatching extra shuttle or using Stop B.
-PASS 3 (24h USM Analytics): 338 records analyzed | Top 3 Peak Hours = ['08:00', '12:00', '17:00']
-
